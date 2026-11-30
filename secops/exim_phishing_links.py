@@ -17,6 +17,7 @@ import gzip
 import html
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -520,6 +521,70 @@ def find_message_file_targeted(info, eid, userdomains, userhomes):
     return None
 
 
+def parse_doveadm_fetch_bytes(raw_bytes):
+    """Convierte la salida de doveadm fetch ('hdr body' o 'raw') a un mensaje RFC 822 en bytes."""
+    if not raw_bytes:
+        return None
+    if b'hdr:\n' in raw_bytes and b'\nbody:\n' in raw_bytes:
+        parts = raw_bytes.split(b'hdr:\n', 1)[1]
+        hdr_part, body_part = parts.split(b'\nbody:\n', 1)
+        return hdr_part.strip() + b'\n\n' + body_part
+    return raw_bytes
+
+
+def fetch_message_via_doveadm(rcpt, eid=None, msg_id=None, subject=None):
+    """Recupera el correo directamente usando doveadm (soporta mdbox, sdbox y Maildir)."""
+    doveadm_cmd = shutil.which('doveadm')
+    if not doveadm_cmd:
+        for p in ('/usr/bin/doveadm', '/usr/local/bin/doveadm', '/bin/doveadm'):
+            if os.path.exists(p):
+                doveadm_cmd = p
+                break
+    if not doveadm_cmd:
+        return None
+
+    lp, dom, _ = parse_recipient(rcpt)
+    if not lp or not dom:
+        return None
+    full_user = f"{lp}@{dom}"
+
+    # Construir consultas posibles ordenadas por precisión
+    queries = []
+    if msg_id:
+        clean_mid = msg_id.strip('<>')
+        queries.append(['HEADER', 'Message-ID', clean_mid])
+    if eid:
+        queries.append(['HEADER', 'Received', eid])
+    if subject:
+        clean_subj = decode_subject(subject)
+        queries.append(['HEADER', 'Subject', clean_subj])
+
+    for q in queries:
+        # 1. Probar primero en mailbox INBOX
+        try:
+            cmd = [doveadm_cmd, 'fetch', '-u', full_user, 'hdr body', 'mailbox', 'INBOX'] + q
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=4)
+            if res.returncode == 0 and res.stdout and b'body:' in res.stdout:
+                parsed = parse_doveadm_fetch_bytes(res.stdout)
+                if parsed:
+                    return parsed
+        except Exception:
+            pass
+
+        # 2. Probar en cualquier buzón (por si está en .spam o papelera)
+        try:
+            cmd = [doveadm_cmd, 'fetch', '-u', full_user, 'hdr body'] + q
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=4)
+            if res.returncode == 0 and res.stdout and b'body:' in res.stdout:
+                parsed = parse_doveadm_fetch_bytes(res.stdout)
+                if parsed:
+                    return parsed
+        except Exception:
+            pass
+
+    return None
+
+
 def maildir_files(base_dirs, cutoff_ts, progress, verbose=False):
     """Genera rutas de archivos en Maildir recientes en cur/, new/ y subcarpetas."""
     scanned = 0
@@ -709,13 +774,26 @@ def main():
             except (OSError, subprocess.TimeoutExpired, FileNotFoundError):
                 continue
 
-        # 2. Búsqueda Dirigida en Buzones
+        # 2. Búsqueda Dirigida en Buzones (Dovecot / Maildir / mdbox)
         userdomains = load_userdomains()
         userhomes = load_userhomes()
 
         pending_eids = [eid for eid in messages if eid not in matches and messages[eid]['delivery_status'][0] == 'ENTREGADO_BUZON']
         for eid in pending_eids:
-            fpath = find_message_file_targeted(messages[eid], eid, userdomains, userhomes)
+            minfo = messages[eid]
+            rcpt = minfo.get('delivery_rcpt') or minfo.get('recipient')
+            subj = minfo.get('subject')
+            mid = minfo.get('msg_id')
+
+            # 2.1. Intentar recuperación nativa vía doveadm (soporta mdbox, sdbox y Maildir)
+            if rcpt:
+                raw_doveadm = fetch_message_via_doveadm(rcpt, eid=eid, msg_id=mid, subject=subj)
+                if raw_doveadm:
+                    matches[eid] = (raw_doveadm, f'DOVECOT:{rcpt}')
+                    continue
+
+            # 2.2. Intentar búsqueda en disco en buzón Maildir físico
+            fpath = find_message_file_targeted(minfo, eid, userdomains, userhomes)
             if fpath:
                 try:
                     raw = Path(fpath).read_bytes()
