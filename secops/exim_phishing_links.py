@@ -28,22 +28,63 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 
-DEFAULT_SUBJECT_RE = r'(Aviso de expiraci(?:\\363|ó|=F3|=C3=B3|o)n|expiraci[óo\\363]n de dominios|renovaci[óo\\363]n.*dominio|suspensi[óo\\363]n.*dominio|\bNeubox\b)'
+DEFAULT_SUBJECT_RE = (
+    r'(Aviso de expiraci(?:\\363|ó|=F3|=C3=B3|o)n|'
+    r'expiraci[óo\\363]n de dominios|'
+    r'renovaci[óo\\363]n.*dominio|'
+    r'suspensi[óo\\363]n.*dominio|'
+    r'(?:tu\s+)?sitio\s*web.*sin\s*conexi[oó\\363]n|'
+    r'sitio\s*web.*fuera\s*de\s*servicio|'
+    r'(?:plan\s+de\s+)?hosting.*venci[oó\\363]|'
+    r'venci[oó\\363]\s*hoy|'
+    r'restaurar\s+tu\s+sitio|'
+    r'conexi[oó\\363]n\s+al\s+dominio|'
+    r'renovar\s+plan|'
+    r'\bNeubox\b)'
+)
 ENTRY_RE = re.compile(r'^\S+\s+\S+\s+(?:\[\d+\]\s+)?([A-Za-z0-9]{5,}-[A-Za-z0-9]+-[A-Za-z0-9]+|\S+)\s+<=\s+(\S+)\s+(.*)$')
 STATUS_RE = re.compile(r'^\S+\s+\S+\s+(?:\[\d+\]\s+)?([A-Za-z0-9]{5,}-[A-Za-z0-9]+-[A-Za-z0-9]+)\s+(=>|->|\*\*|==)\s+(.*)$')
 EXIM_RE = re.compile(r'\bid\s*=?\s*([A-Za-z0-9]{5,}-[A-Za-z0-9]+-[A-Za-z0-9]+)\b')
 IP_RE = re.compile(r'\[(\d{1,3}(?:\.\d{1,3}){3})\]')
 URL_RE = re.compile(r'https?://[^\s<>"\']+', re.I)
-ACTION_RE = re.compile(r'renov|pagar|pago|payment|pay now|factura|actualizar|continuar|verificar|renew|expire|reactiv|soporte|acceso|login|iniciar|cuenta|desbloque', re.I)
-CSV_FIELDS = ['server', 'exim_id', 'sender', 'recipient', 'subject', 'source_ip', 'url', 'url_host', 'anchor_text', 'action_link', 'mail_file']
+ACTION_RE = re.compile(
+    r'renov|pagar|pago|payment|pay now|factura|actualizar|continuar|verificar|'
+    r'renew|expire|reactiv|soporte|acceso|login|iniciar|cuenta|desbloque|'
+    r'restaurar|re-activar|desactivar|servicio|conectar|conexi[oó]n|plan',
+    re.I
+)
+PRIVATE_IP_PREFIXES = (
+    '127.', '10.', '192.168.', '172.16.', '172.17.', '172.18.', '172.19.',
+    '172.20.', '172.21.', '172.22.', '172.23.', '172.24.', '172.25.',
+    '172.26.', '172.27.', '172.28.', '172.29.', '172.30.', '172.31.', '0.',
+    '::1', 'fe80:'
+)
+CSV_FIELDS = [
+    'server', 'exim_id', 'sender', 'sender_from', 'recipient', 'subject',
+    'source_ip', 'gateway_ip', 'url', 'url_host', 'anchor_text', 'action_link',
+    'is_image', 'mail_file'
+]
+
+
+def is_public_ip(ip):
+    """Comprueba si una dirección IP es pública."""
+    return bool(ip) and not ip.startswith(PRIVATE_IP_PREFIXES)
 
 
 def decode_subject(val):
-    """Decodifica asuntos de Exim manejando escapes octales (\363) y encabezados MIME RFC 2047."""
+    """Decodifica asuntos de Exim manejando escapes octales (\363, \303\241) y encabezados MIME RFC 2047."""
     if not val:
         return ''
     try:
-        val = re.sub(r'\\([0-7]{3})', lambda m: bytes([int(m.group(1), 8)]).decode('latin1', errors='replace'), val)
+        def replace_octals(m):
+            chunk = m.group(0)
+            octals = re.findall(r'\\([0-7]{3})', chunk)
+            b = bytes([int(o, 8) for o in octals])
+            try:
+                return b.decode('utf-8')
+            except UnicodeDecodeError:
+                return b.decode('latin1', errors='replace')
+        val = re.sub(r'(?:\\[0-7]{3})+', replace_octals, val)
     except Exception:
         pass
     try:
@@ -133,15 +174,57 @@ def links_from_message(raw):
     return message, sorted(found)
 
 
-def extract_ip_from_message(message):
-    """Extrae la IP pública origen desde los encabezados Received si no estaba en el log."""
-    for r in message.get_all('Received', []) or []:
+def extract_ips_from_message(message, log_ip=None):
+    """Extrae la IP origen real y la IP de conexión/gateway desde encabezados SPF, Auth y Received."""
+    spf_ip = None
+    for spf in message.get_all('Received-SPF', []) or []:
+        m = re.search(r'client-ip=([0-9a-fA-F.:]+)', str(spf))
+        if m and is_public_ip(m.group(1)):
+            spf_ip = m.group(1)
+            break
+
+    auth_ip = None
+    for auth in message.get_all('Authentication-Results', []) or []:
+        m = re.search(r'smtp\.(?:remote-ip|client-ip)=([0-9a-fA-F.:]+)', str(auth))
+        if m and is_public_ip(m.group(1)):
+            auth_ip = m.group(1)
+            break
+
+    header_ip = None
+    for h in ('X-Originating-IP', 'X-Sender-IP', 'X-Real-IP', 'X-Client-IP', 'X-Forwarded-For'):
+        val = message.get(h)
+        if val:
+            m = re.search(r'(\d{1,3}(?:\.\d{1,3}){3})', str(val))
+            if m and is_public_ip(m.group(1)):
+                header_ip = m.group(1)
+                break
+
+    received_ips = []
+    # Recorrer Received en orden cronológico inverso (desde el primer salto externo hasta el último)
+    for r in reversed(message.get_all('Received', []) or []):
         for ip in IP_RE.findall(str(r)):
-            if not ip.startswith(('127.', '10.', '192.168.', '172.16.', '172.17.', '172.18.', '172.19.',
-                                  '172.20.', '172.21.', '172.22.', '172.23.', '172.24.', '172.25.',
-                                  '172.26.', '172.27.', '172.28.', '172.29.', '172.30.', '172.31.', '0.')):
-                return ip
-    return ''
+            if is_public_ip(ip) and ip not in received_ips:
+                received_ips.append(ip)
+
+    real_ip = spf_ip or auth_ip or header_ip
+    if not real_ip and received_ips:
+        real_ip = received_ips[0]
+    if not real_ip:
+        real_ip = log_ip or ''
+
+    gateway_ip = ''
+    if log_ip and log_ip != real_ip:
+        gateway_ip = log_ip
+    elif received_ips and received_ips[-1] != real_ip:
+        gateway_ip = received_ips[-1]
+
+    return real_ip, gateway_ip
+
+
+def extract_ip_from_message(message):
+    """Compatibilidad: extrae la IP pública origen desde los encabezados."""
+    real_ip, _ = extract_ips_from_message(message)
+    return real_ip
 
 
 def read_log(fp):
@@ -197,7 +280,7 @@ def parse_recipient(rcpt):
     return local_part.lower(), domain.lower(), folder.lower()
 
 
-def select_ids(logs, allowed_senders, subject_pattern, cutoff_str=None, verbose=False):
+def select_ids(logs, allowed_senders, subject_pattern, cutoff_str=None, verbose=False, allowed_sender_patterns=None):
     """Escanea los logs de Exim y selecciona los IDs que coinciden con los filtros, analizando estados de entrega."""
     raw_messages = {}
     source_ips = {}
@@ -225,6 +308,11 @@ def select_ids(logs, allowed_senders, subject_pattern, cutoff_str=None, verbose=
                 if allowed_senders:
                     domain = sender.lower().rsplit('@', 1)[-1]
                     if domain not in allowed_senders:
+                        continue
+
+                if allowed_sender_patterns:
+                    sender_lower = sender.lower()
+                    if not any(pat.lower() in sender_lower for pat in allowed_sender_patterns):
                         continue
 
                 t = re.search(r'\bT="([^"]*)"', rest)
@@ -417,9 +505,28 @@ def maildir_files(base_dirs, cutoff_ts, progress, verbose=False):
 def parse_extracted_rows(info, exim_id, raw, path):
     """Parsea el mensaje y devuelve las filas estructuradas con enlaces y metadatos."""
     message, links = links_from_message(raw)
-    recipients = info.get('delivery_rcpt') or info.get('recipient', '') or ', '.join(filter(None, [message.get('To'), message.get('Delivered-To')]))
-    subj = str(info.get('subject') or message.get('Subject') or '')
-    src_ip = info.get('source_ip') or extract_ip_from_message(message)
+
+    # Destinatarios sin duplicados
+    rcpts_list = []
+    if info.get('delivery_rcpt'):
+        rcpts_list.append(info['delivery_rcpt'])
+    elif info.get('recipient'):
+        rcpts_list.append(info['recipient'])
+    for h in (message.get_all('To', []) or []) + (message.get_all('Delivered-To', []) or []):
+        for addr in str(h).split(','):
+            c = addr.strip('<> ')
+            if c and c not in rcpts_list:
+                rcpts_list.append(c)
+    recipients = ', '.join(rcpts_list) if rcpts_list else 'Desconocido'
+
+    raw_subj = message.get('Subject') or info.get('subject') or ''
+    subj = decode_subject(str(raw_subj))
+
+    log_ip = info.get('source_ip', '')
+    real_ip, gateway_ip = extract_ips_from_message(message, log_ip)
+
+    envelope_sender = info.get('sender') or (message.get('Return-Path') or '').strip('<> ')
+    header_from = str(make_header(decode_header(str(message.get('From') or '')))).strip()
 
     rows = []
     for url, text in links:
@@ -427,20 +534,35 @@ def parse_extracted_rows(info, exim_id, raw, path):
             host = (urlsplit(url).hostname or '').lower()
         except ValueError:
             host = ''
+        is_action = bool(ACTION_RE.search(text) or ACTION_RE.search(url))
+        is_image = bool(re.search(r'\.(png|jpe?g|gif|svg|ico|webp)(\?.*)?$', url, re.I))
+
         rows.append({
             'server': socket.gethostname(),
             'exim_id': exim_id,
-            'sender': info.get('sender') or message.get('Return-Path', ''),
+            'sender': envelope_sender,
+            'sender_from': header_from,
             'recipient': recipients,
             'subject': subj,
-            'source_ip': src_ip,
+            'source_ip': real_ip,
+            'gateway_ip': gateway_ip,
             'url': url,
             'url_host': host,
             'anchor_text': text,
-            'action_link': 'SI' if ACTION_RE.search(text) or ACTION_RE.search(url) else 'NO',
+            'action_link': 'SI' if is_action else 'NO',
+            'is_image': 'SI' if is_image else 'NO',
             'mail_file': path
         })
-    return rows
+    meta = {
+        'real_ip': real_ip,
+        'gateway_ip': gateway_ip,
+        'sender': envelope_sender,
+        'sender_from': header_from,
+        'recipient': recipients,
+        'subject': subj,
+        'mail_file': path
+    }
+    return rows, meta
 
 
 def main():
@@ -449,6 +571,7 @@ def main():
     )
     ap.add_argument('--days', type=int, default=5, help='Antigüedad máxima en días para analizar (por defecto: 5)')
     ap.add_argument('--subject', default=DEFAULT_SUBJECT_RE, help='Expresión regular para filtrar por asunto del correo')
+    ap.add_argument('--sender', action='append', help='Filtrar por remitente específico o patrón (ej. usuario@dominio.com)')
     ap.add_argument('--sender-domain', action='append', help='Filtrar por dominio del remitente')
     ap.add_argument('--all-senders', action='store_true', default=False, help='Evaluar todos los remitentes sin filtrar')
     ap.add_argument('--verbose', action='store_true', help='Mostrar progreso detallado de lectura de logs y buzones')
@@ -468,8 +591,17 @@ def main():
 
     counts = Counter()
     hosts = Counter()
+    action_counts = Counter()
+    action_hosts = Counter()
+    senders_counter = Counter()
+    froms_map = {}
+    ips_counter = Counter()
+    gateways_counter = Counter()
+
     matches = {}
     all_extracted_rows = []
+    msg_metadata = {}
+    msg_links_map = {}
 
     if args.eml:
         try:
@@ -479,7 +611,7 @@ def main():
             return 1
 
         ids = EXIM_RE.findall(raw.decode('latin1', errors='replace').split('\n\n', 1)[0])
-        eid = ids[-1] if ids else 'EML_TEST'
+        eid = ids[0] if ids else (ids[-1] if ids else 'EML_TEST')
         messages = {eid: {'sender': '', 'recipient': '', 'subject': '', 'source_ip': '', 'delivery_status': ('EML', 'prueba local')}}
         matches[eid] = (raw, args.eml)
     else:
@@ -502,7 +634,9 @@ def main():
         cutoff_ts = (dt.datetime.now() - dt.timedelta(days=args.days + 1)).timestamp()
 
         allowed_senders = {s.lower().lstrip('@') for s in args.sender_domain} if args.sender_domain else set()
-        messages, raw_messages, delivery_stats = select_ids(logs, allowed_senders, args.subject, cutoff_str, args.verbose)
+        messages, raw_messages, delivery_stats = select_ids(
+            logs, allowed_senders, args.subject, cutoff_str, args.verbose, allowed_sender_patterns=args.sender
+        )
 
         if not messages:
             print('=' * 75)
@@ -589,43 +723,99 @@ def main():
     # 4. Extracción de enlaces de correos recuperados
     for eid, (raw, path) in matches.items():
         try:
-            rows = parse_extracted_rows(messages.get(eid, {}), eid, raw, path)
+            rows, meta = parse_extracted_rows(messages.get(eid, {}), eid, raw, path)
         except Exception:
             continue
+
+        msg_metadata[eid] = meta
+        msg_links_map[eid] = rows
+
+        env_sender = meta['sender']
+        hdr_from = meta['sender_from']
+        real_ip = meta['real_ip']
+        gw_ip = meta['gateway_ip']
+
+        if env_sender:
+            senders_counter[env_sender] += 1
+            if hdr_from and hdr_from != env_sender:
+                froms_map[env_sender] = hdr_from
+        if real_ip:
+            ips_counter[real_ip] += 1
+        if gw_ip:
+            gateways_counter[gw_ip] += 1
 
         for r in rows:
             all_extracted_rows.append(r)
             counts[r['url']] += 1
             if r['url_host']:
                 hosts[r['url_host']] += 1
+            if r['action_link'] == 'SI':
+                action_counts[r['url']] += 1
+                if r['url_host']:
+                    action_hosts[r['url_host']] += 1
 
     # ==========================
     # SALIDA FINAL DETALLADA
     # ==========================
     print('=' * 75)
-    print('  ENLACES Y DOMINIOS DE PHISHING DETECTADOS')
+    print('  AUDITORÍA DE PHISHING EN EXIM / MAILDIR')
     print('=' * 75)
-    if counts:
-        print('DOMINIOS DE PHISHING:')
-        for host, n in hosts.most_common():
-            print(f'  • {host} ({n} apariciones)')
+    if counts or msg_metadata:
+        if senders_counter:
+            print('REMITENTES DETECTADOS (ENVELOPE-FROM Y CABECERA):')
+            for snd, n in senders_counter.most_common():
+                hdr_info = f' [De: {froms_map[snd]}]' if snd in froms_map else ''
+                print(f'  • {snd:<40} ({n} correos){hdr_info}')
 
-        print('\nENLACES (URLs):')
-        for url, n in counts.most_common():
-            print(f'  • {url}')
+        if ips_counter:
+            print('\nIPS ORIGEN DETECTADAS (ATACANTES / ENVÍO):')
+            for ip, n in ips_counter.most_common():
+                gw_str = f' [Gateway/Relay: {", ".join(gateways_counter.keys())}]' if gateways_counter else ''
+                print(f'  • {ip:<18} ({n} envíos){gw_str}')
+
+        if action_hosts:
+            print('\nDOMINIOS DE PHISHING (ENLACES DE ACCIÓN):')
+            for host, n in action_hosts.most_common():
+                print(f'  • {host:<40} ({n} enlaces)')
+
+        if action_counts:
+            print('\nENLACES PRINCIPALES (URLs DE ACCIÓN / PHISHING):')
+            for url, n in action_counts.most_common():
+                print(f'  • {url}')
+
+        other_hosts = set(hosts.keys()) - set(action_hosts.keys())
+        if other_hosts:
+            print('\nOTROS DOMINIOS EN EL CUERPO (RECURSOS / SEÑUELOS):')
+            for h in sorted(other_hosts):
+                print(f'  • {h:<40} ({hosts[h]} apariciones)')
 
         print('\n' + '=' * 75)
-        print('  DETALLE DE MENSAJES RECUPERADOS (ID EXIM Y DESTINATARIO)')
+        print('  DETALLE DE MENSAJES Y ENLACES (POR CORREO)')
         print('=' * 75)
-        for i, r in enumerate(all_extracted_rows, 1):
-            print(f'  [{i}] ID Exim:      {r["exim_id"]} (IP Origen: {r["source_ip"] or "No registrada"})')
-            print(f'      Destinatario: {r["recipient"]}')
-            print(f'      Remitente:    {r["sender"]}')
-            print(f'      Asunto:       {r["subject"]}')
-            print(f'      Texto Enlace: {r["anchor_text"]} [Acción: {r["action_link"]}]')
-            print(f'      URL:          {r["url"]}')
-            print(f'      Archivo Mail: {r["mail_file"]}')
-            if i < len(all_extracted_rows):
+        for i, (eid, m) in enumerate(msg_metadata.items(), 1):
+            ip_str = m['real_ip'] or 'No registrada'
+            if m['gateway_ip']:
+                ip_str += f' (Gateway/Relay: {m["gateway_ip"]})'
+            print(f'  [{i}] ID Exim:      {eid}')
+            print(f'      IP Origen:    {ip_str}')
+            print(f'      Remitente:    {m["sender"]}')
+            if m["sender_from"] and m["sender_from"] != m["sender"]:
+                print(f'      De (Header):  {m["sender_from"]}')
+            print(f'      Destinatario: {m["recipient"]}')
+            print(f'      Asunto:       {m["subject"]}')
+            print(f'      Archivo Mail: {m["mail_file"]}')
+
+            links_in_msg = msg_links_map.get(eid, [])
+            if links_in_msg:
+                print(f'      Enlaces dentro del mensaje ({len(links_in_msg)}):')
+                for l in links_in_msg:
+                    tag = '[PHISHING/ACCIÓN]' if l['action_link'] == 'SI' else ('[RECURSO/IMAGEN]' if l['is_image'] == 'SI' else '[ENLACE]')
+                    print(f'        {tag:<18} {l["url"]}')
+                    if l['anchor_text'] and l['anchor_text'] != '(enlace web)':
+                        print(f'                            Texto ancla: "{l["anchor_text"]}"')
+            else:
+                print('      Enlaces:      (Sin enlaces detectados)')
+            if i < len(msg_metadata):
                 print('      ' + '-' * 65)
     else:
         print('[!] Los archivos de los correos ya no se encuentran en los buzones del servidor')
@@ -637,7 +827,7 @@ def main():
             for eid in delivered_eids[:20]:
                 info = messages[eid]
                 rcpt = info.get('delivery_rcpt') or info.get('recipient')
-                print(f'  • ID Exim: {eid:<25} | Destinatario: {rcpt}')
+                print(f'  • ID Exim: {eid:<25} | IP: {info.get("source_ip", "N/A"):<15} | Destinatario: {rcpt}')
                 print(f'    Remitente: {info.get("sender"):<23} | Asunto: {info.get("subject")[:45]}')
     print('=' * 75)
 
@@ -648,6 +838,8 @@ def main():
             details_csv = str(prefix) + '_detalle.csv'
             urls_csv = str(prefix) + '_urls.csv'
             doms_csv = str(prefix) + '_dominios.csv'
+            ips_csv = str(prefix) + '_ips.csv'
+            senders_csv = str(prefix) + '_remitentes.csv'
 
             with open(details_csv, 'w', encoding='utf-8', newline='') as out:
                 writer = csv.DictWriter(out, fieldnames=CSV_FIELDS)
@@ -657,19 +849,36 @@ def main():
 
             with open(urls_csv, 'w', encoding='utf-8', newline='') as f:
                 w = csv.writer(f)
-                w.writerow(['mensajes', 'url'])
+                w.writerow(['mensajes', 'url', 'es_accion'])
                 for url, count in counts.most_common():
-                    w.writerow([count, url])
+                    w.writerow([count, url, 'SI' if action_counts.get(url) else 'NO'])
 
             with open(doms_csv, 'w', encoding='utf-8', newline='') as f:
                 w = csv.writer(f)
-                w.writerow(['apariciones', 'dominio_enlace'])
+                w.writerow(['apariciones', 'dominio_enlace', 'es_phishing'])
                 for host, count in hosts.most_common():
-                    w.writerow([count, host])
+                    w.writerow([count, host, 'SI' if action_hosts.get(host) else 'NO'])
 
-            print(f'\n[✓] Reportes CSV exportados en: {details_csv}')
-        except Exception:
-            pass
+            with open(ips_csv, 'w', encoding='utf-8', newline='') as f:
+                w = csv.writer(f)
+                w.writerow(['envios', 'ip_origen', 'gateway_relay'])
+                for ip, count in ips_counter.most_common():
+                    w.writerow([count, ip, ', '.join(gateways_counter.keys()) if gateways_counter else ''])
+
+            with open(senders_csv, 'w', encoding='utf-8', newline='') as f:
+                w = csv.writer(f)
+                w.writerow(['correos', 'remitente_envelope', 'cabecera_from'])
+                for snd, count in senders_counter.most_common():
+                    w.writerow([count, snd, froms_map.get(snd, '')])
+
+            print(f'\n[✓] Reportes CSV exportados en:')
+            print(f'    • {details_csv}')
+            print(f'    • {ips_csv}')
+            print(f'    • {senders_csv}')
+            print(f'    • {urls_csv}')
+            print(f'    • {doms_csv}')
+        except Exception as err:
+            print(f'[!] Error al exportar CSV: {err}', file=sys.stderr)
 
     return 0
 
