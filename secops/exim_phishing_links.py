@@ -44,7 +44,7 @@ DEFAULT_SUBJECT_RE = (
 )
 ENTRY_RE = re.compile(r'^\S+\s+\S+\s+(?:\[\d+\]\s+)?([A-Za-z0-9]{5,}-[A-Za-z0-9]+-[A-Za-z0-9]+|\S+)\s+<=\s+(\S+)\s+(.*)$')
 STATUS_RE = re.compile(r'^\S+\s+\S+\s+(?:\[\d+\]\s+)?([A-Za-z0-9]{5,}-[A-Za-z0-9]+-[A-Za-z0-9]+)\s+(=>|->|\*\*|==)\s+(.*)$')
-EXIM_RE = re.compile(r'\bid\s*=?\s*([A-Za-z0-9]{5,}-[A-Za-z0-9]+-[A-Za-z0-9]+)\b')
+EXIM_RE = re.compile(r'\b([0-9][A-Za-z0-9]{5}-[0-9A-Za-z]{6,11}-[0-9A-Za-z]{2,5})\b')
 IP_RE = re.compile(r'\[(\d{1,3}(?:\.\d{1,3}){3})\]')
 URL_RE = re.compile(r'https?://[^\s<>"\']+', re.I)
 ACTION_RE = re.compile(
@@ -269,15 +269,23 @@ def load_userhomes():
 
 
 def parse_recipient(rcpt):
-    """Extrae usuario local, dominio y subcarpeta (ej. ventas+spam@dom.com -> ventas, dom.com, spam)."""
-    clean = rcpt.strip('<> ').split()[0] if rcpt else ''
+    """Extrae usuario local, dominio y subcarpeta (soporta 'user@dom.com', '<user@dom.com>', 'Nombre <user@dom.com>')."""
+    if not rcpt:
+        return '', '', ''
+    m = re.search(r'<([^>]+)>', rcpt)
+    clean = m.group(1).strip() if m else rcpt.strip()
+    if '@' not in clean:
+        for token in rcpt.replace('<', ' ').replace('>', ' ').split():
+            if '@' in token:
+                clean = token.strip(',;')
+                break
     if '@' not in clean:
         return '', '', ''
     local_part, domain = clean.rsplit('@', 1)
     folder = ''
     if '+' in local_part:
         local_part, folder = local_part.split('+', 1)
-    return local_part.lower(), domain.lower(), folder.lower()
+    return local_part.strip().lower(), domain.strip().lower(), folder.strip().lower()
 
 
 def select_ids(logs, allowed_senders, subject_pattern, cutoff_str=None, verbose=False, allowed_sender_patterns=None):
@@ -407,7 +415,7 @@ def find_mail_dirs():
 
 
 def header_identifiers(path, byte_limit=131072):
-    """Extrae IDs de Exim y Message-ID del encabezado de un correo."""
+    """Extrae IDs de Exim, Message-ID, Subject y Sender del encabezado de un correo."""
     try:
         with open(path, 'rb') as f:
             buf = bytearray()
@@ -416,11 +424,15 @@ def header_identifiers(path, byte_limit=131072):
                 if line in (b'\n', b'\r\n') or len(buf) > byte_limit:
                     break
     except (OSError, PermissionError):
-        return set(), set()
+        return set(), set(), '', ''
     head = bytes(buf).decode('latin1', errors='replace')
     eids = set(EXIM_RE.findall(head))
     msg_ids = set(re.findall(r'(?i)\bmessage-id:\s*<?([^>\s]+)>?', head))
-    return eids, msg_ids
+    subj_m = re.search(r'(?i)\bsubject:\s*([^\r\n]+)', head)
+    subj = decode_subject(subj_m.group(1).strip()) if subj_m else ''
+    from_m = re.search(r'(?i)\b(?:from|return-path):\s*([^\r\n]+)', head)
+    sender = from_m.group(1).strip('<> ') if from_m else ''
+    return eids, msg_ids, subj, sender
 
 
 def find_message_file_targeted(info, eid, userdomains, userhomes):
@@ -435,30 +447,52 @@ def find_message_file_targeted(info, eid, userdomains, userhomes):
     if user and user in userhomes:
         candidate_homes.append(userhomes[user])
 
+    # Buscar en particiones /home*, /usr/home*, etc.
     if not candidate_homes:
-        for p in glob.glob(f'/home*/mail/{domain}') + glob.glob(f'/home*/*/mail/{domain}'):
+        for p in glob.glob(f'/home*/*/mail/{domain}') + glob.glob(f'/usr/home*/*/mail/{domain}'):
             candidate_homes.append(os.path.dirname(os.path.dirname(p)))
+        if not candidate_homes and user:
+            for p in glob.glob(f'/home*/{user}') + glob.glob(f'/usr/home*/{user}'):
+                candidate_homes.append(p)
 
     search_dirs = []
     for chome in candidate_homes:
-        mbox_base = os.path.join(chome, 'mail', domain, local_part)
-        if not os.path.isdir(mbox_base):
-            mbox_base = os.path.join(chome, 'imap', domain, local_part, 'Maildir')
-        if not os.path.isdir(mbox_base):
-            continue
+        candidate_bases = [
+            os.path.join(chome, 'mail', domain, local_part),
+            os.path.join(chome, 'mail', local_part),
+            os.path.join(chome, 'imap', domain, local_part, 'Maildir'),
+            os.path.join(chome, 'Maildir'),
+        ]
+        # En cPanel la cuenta principal del usuario (ej. bequest@bequest.com.mx) se almacena directamente en /home/bequest/mail/
+        if user and local_part.lower() == user.lower():
+            candidate_bases.append(os.path.join(chome, 'mail'))
 
-        subfolders = ['', '.spam', '.Junk', '.Spam', '.Trash', '.INBOX.spam', '.INBOX.junk']
-        for sub in subfolders:
-            fpath = os.path.join(mbox_base, sub) if sub else mbox_base
-            for leaf in ('new', 'cur'):
-                leaf_path = os.path.join(fpath, leaf)
-                if os.path.isdir(leaf_path):
-                    search_dirs.append(leaf_path)
+        for mbox_base in candidate_bases:
+            if not os.path.isdir(mbox_base):
+                continue
+
+            subfolders = ['', '.spam', '.Junk', '.Spam', '.Trash', '.INBOX.spam', '.INBOX.junk']
+            try:
+                for entry in os.listdir(mbox_base):
+                    if entry.startswith('.') and os.path.isdir(os.path.join(mbox_base, entry)):
+                        if entry not in subfolders:
+                            subfolders.append(entry)
+            except OSError:
+                pass
+
+            for sub in subfolders:
+                fpath = os.path.join(mbox_base, sub) if sub else mbox_base
+                for leaf in ('new', 'cur'):
+                    leaf_path = os.path.join(fpath, leaf)
+                    if os.path.isdir(leaf_path) and leaf_path not in search_dirs:
+                        search_dirs.append(leaf_path)
 
     target_eids = {eid}
     if info.get('parent_id'):
         target_eids.add(info['parent_id'])
-    target_msgid = info.get('msg_id', '').lower()
+    target_msgid = info.get('msg_id', '').lower().strip('<>')
+    target_subj = decode_subject(info.get('subject', '')).lower()
+    target_sender = (info.get('sender', '') or '').lower().strip('<> ')
 
     for sdir in search_dirs:
         try:
@@ -466,9 +500,20 @@ def find_message_file_targeted(info, eid, userdomains, userhomes):
                 fpath = os.path.join(sdir, fname)
                 if not os.path.isfile(fpath):
                     continue
-                eids, msg_ids = header_identifiers(fpath)
-                if (eids & target_eids) or (target_msgid and target_msgid in {m.lower() for m in msg_ids}):
+                eids, msg_ids, file_subj, file_sender = header_identifiers(fpath)
+
+                # 1. Coincidencia por ID de Exim
+                if eids & target_eids:
                     return fpath
+
+                # 2. Coincidencia por Message-ID
+                if target_msgid and target_msgid in {m.lower().strip('<>') for m in msg_ids}:
+                    return fpath
+
+                # 3. Coincidencia en el buzón dirigido por Asunto y Remitente
+                if target_subj and file_subj and (target_subj in file_subj.lower() or file_subj.lower() in target_subj):
+                    if not target_sender or (target_sender in file_sender.lower()):
+                        return fpath
         except OSError:
             continue
 
@@ -691,22 +736,32 @@ def main():
                     if info.get('parent_id'):
                         id_to_main_eid[info['parent_id']] = eid
                     if info.get('msg_id'):
-                        msgid_to_main_eid[info['msg_id']] = eid
+                        msgid_to_main_eid[info['msg_id'].lower().strip('<>')] = eid
 
                 for path in maildir_files(mail_bases, cutoff_ts, args.progress, args.verbose):
                     if not target_eids:
                         break
 
-                    eids, msg_ids = header_identifiers(path)
+                    eids, msg_ids, file_subj, file_sender = header_identifiers(path)
                     candidate_eids = set()
                     for eid in eids:
                         if eid in id_to_main_eid:
                             candidate_eids.add(id_to_main_eid[eid])
                     for mid in msg_ids:
-                        if mid in msgid_to_main_eid:
-                            candidate_eids.add(msgid_to_main_eid[mid])
+                        mid_clean = mid.lower().strip('<>')
+                        if mid_clean in msgid_to_main_eid:
+                            candidate_eids.add(msgid_to_main_eid[mid_clean])
 
                     matched_now = candidate_eids & target_eids
+                    if not matched_now and file_subj:
+                        for teid in list(target_eids):
+                            tinfo = messages[teid]
+                            tsubj = decode_subject(tinfo.get('subject', '')).lower()
+                            tsender = (tinfo.get('sender', '') or '').lower().strip('<> ')
+                            if tsubj and (tsubj in file_subj.lower() or file_subj.lower() in tsubj):
+                                if not tsender or tsender in file_sender.lower():
+                                    matched_now.add(teid)
+                                    break
                     if not matched_now:
                         continue
 
