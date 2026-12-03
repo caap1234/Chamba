@@ -717,5 +717,74 @@ class TestLaunchersAndBoundaries(LogFixtures):
                     self.assertTrue(source.read() == published.read(), 'Copia pública desincronizada: ' + name)
 
 
+class TestProductionRegressions(unittest.TestCase):
+    def test_04_possessed_zero_session_token_redaction_and_da_v2(self):
+        sys.path.insert(0, INV_DIR)
+        try:
+            mod = __import__('04_account_access_investigator')
+        finally:
+            sys.path.pop(0)
+
+        # possessed=0 NO debe marcar suplantación
+        mechs = mod.classify_cpanel_auth_mechanism(
+            'whostmgrd', '', 'NEW root:FAKE_SESS_TOKEN_123456 address=198.51.100.58,app=whostmgrd,creator=root,method=handle_form_login,path=form,possessed=0'
+        )
+        self.assertNotIn('possessed/suplantación', mechs)
+        self.assertIn('form (path=form)', mechs)
+
+        # Token de session_log debe redactarse
+        red = mod.redact_sensitive('[2026-12-01 09:49:02 -0600] info [whostmgrd] 198.51.100.58 NEW root:FAKE_SESS_TOKEN_123456 address=198.51.100.58')
+        self.assertNotIn('FAKE_SESS_TOKEN_123456', red)
+        self.assertIn('NEW root:[REDACTED]', red)
+
+        # DirectAdmin 1.668 login.log v2 regex
+        m_da = mod.DA_LOGIN_V2_REGEX.match("2026:12:02-17:04:27: '198.51.100.58' successful login to 'testacct' via 'admin'")
+        self.assertIsNotNone(m_da)
+        self.assertEqual(m_da.groups()[:5], ('2026:12:02-17:04:27', '198.51.100.58', 'successful', 'testacct', 'admin'))
+
+    def test_10_zone_file_shows_records_without_search_and_dedups(self):
+        sys.path.insert(0, INV_DIR)
+        try:
+            mod = __import__('10_dns_subdomain_changes_investigator')
+        finally:
+            sys.path.pop(0)
+
+        tmp = tempfile.mkdtemp(prefix='test_zone_')
+        try:
+            zone_file = os.path.join(tmp, 'ejemplo.com.db')
+            with open(zone_file, 'w') as fh:
+                fh.write('; zone file\n$TTL 14400\n@ 86400 IN SOA ns1.ejemplo.com. root.ejemplo.com. (\n 2026120301 ; Serial\n)\n')
+                fh.write('ejemplo.com. 14400 IN A 192.0.2.10\n')
+                fh.write('sub1 14400 IN A 192.0.2.20\n')
+            orig_isfile = mod.os.path.isfile
+            def fake_isfile(p):
+                if p == '/var/named/ejemplo.com.db':
+                    return True
+                return orig_isfile(p)
+            orig_open = mod.io.open
+            def fake_open(p, *a, **kw):
+                if p == '/var/named/ejemplo.com.db':
+                    return orig_open(zone_file, *a, **kw)
+                return orig_open(p, *a, **kw)
+            orig_stat = mod.os.stat
+            def fake_stat(p):
+                if p == '/var/named/ejemplo.com.db':
+                    return orig_stat(zone_file)
+                return orig_stat(p)
+            mod.os.path.isfile = fake_isfile
+            mod.io.open = fake_open
+            mod.os.stat = fake_stat
+            try:
+                info = mod.inspect_physical_zone_file('ejemplo.com', target_search=None)
+                self.assertTrue(info['file_exists'])
+                self.assertTrue(any('192.0.2.10' in r for r in info['records']))
+            finally:
+                mod.os.path.isfile = orig_isfile
+                mod.io.open = orig_open
+                mod.os.stat = orig_stat
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -34,6 +34,8 @@ import zlib
 
 try:
     import lzma
+    if not hasattr(lzma, 'open'):
+        lzma = None
 except ImportError:
     lzma = None
 
@@ -63,7 +65,16 @@ DA_LOGIN_REGEX = re.compile(
     r'^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d)\s+ip=([^\s]+)\s+user=(\S+)\s+result=(successful|failed|success|failure)(.*)$',
     re.I
 )
-DA_SYSTEM_DATE_REGEX = re.compile(r'^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d)\s+(.*)$')
+DA_LOGIN_V2_REGEX = re.compile(
+    r"^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d):\s+'([^']+)'\s+(successful|failed)\s+login\s+to\s+'([^']+)'(?:\s+via\s+'([^']+)')?(.*)$",
+    re.I
+)
+DA_LOGIN_FAIL_ATTEMPTS_RE = re.compile(
+    r"^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d):\s+'([^']+)'\s+(\d+\s+failed\s+login\s+attempts?.*)$",
+    re.I
+)
+DA_SYSTEM_DATE_REGEX = re.compile(r'^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d):?\s+(.*)$')
+DA_ACCESS_LOG_REGEX = re.compile(r'^(\d{2}/\d{2}/\d{4}:\d\d:\d\d:\d\d)\t([^\s]+)\s+([A-Z]+)\s+([^\s]+)(.*)$')
 
 SSH_SYSLOG_PREFIX = r'^([A-Z][a-z]{2}\s+\d{1,2}\s+\d\d:\d\d:\d\d)\s+\S+\s+sshd\[\d+\]:\s+(.*)$'
 SSH_ISO_PREFIX = r'^(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)\s+\S+\s+sshd\[\d+\]:\s+(.*)$'
@@ -81,6 +92,7 @@ SSH_INVALID_USER_RE = re.compile(
 )
 
 XFF_HEADER_RE = re.compile(r'X-Forwarded-For:\s*([^\r\n"\]]+)', re.I)
+SESSION_LOG_TOKEN_RE = re.compile(r'(\b(?:NEW|PURGE|EXPIRED|CREATE)\s+[a-zA-Z0-9._-]+):([^\s,]+)')
 CPSESS_RE = re.compile(r'(cpsess[0-9a-zA-Z]+)')
 SESSION_KV_RE = re.compile(r'(session_id|session|sid|token|api_token|accesshash|key|pass|password|secret|auth)=([^&\s"\']+)', re.I)
 AUTH_HEADER_RE = re.compile(r'(Authorization:\s*(?:Bearer|Basic|whm|cpanel)\s+)([^\r\n"\']+)', re.I)
@@ -221,7 +233,8 @@ def redact_sensitive(text):
     """Redacta tokens, session_id, cpsess y credenciales sin alterar estructura del log."""
     if not text:
         return text
-    out = CPSESS_RE.sub('cpsess[REDACTED]', text)
+    out = SESSION_LOG_TOKEN_RE.sub(r'\1:[REDACTED]', text)
+    out = CPSESS_RE.sub('cpsess[REDACTED]', out)
     out = SESSION_KV_RE.sub(r'\1=[REDACTED]', out)
     out = AUTH_HEADER_RE.sub(r'\1[REDACTED]', out)
     out = COOKIE_RE.sub(r'\1[REDACTED]', out)
@@ -420,9 +433,9 @@ def classify_cpanel_auth_mechanism(service, request_uri, extra_text):
     low = combined.lower()
     tags = []
 
-    if 'possessed' in low or 'impersonat' in low:
+    if re.search(r'\bpossessed=(?:1|true|yes)\b|\bpossessed\s+by\b|\bimpersonat', low):
         tags.append('possessed/suplantación')
-    if 'path=form' in low or ('/login' in low and ('post' in low or 'login_only' in low)):
+    if 'path=form' in low or 'handle_form_login' in low or ('/login' in low and ('post' in low or 'login_only' in low)):
         tags.append('form (path=form)' if 'path=form' in low else 'form')
     if 'sso' in low or 'create_user_session' in low or 'xfer' in low or 'login_session' in low:
         tags.append('SSO')
@@ -443,12 +456,12 @@ def extract_actors_from_cpanel(user_field, extra_text):
     effective_user = (user_field or '').strip()
     actor_user = effective_user
     low = (extra_text or '').lower()
+    is_possessed = bool(re.search(r'\bpossessed=(?:1|true|yes)\b|\bpossessed\s+by\b|\bimpersonat', low))
 
-    # Ej: "possessed by root", "origin=root", "actor=reseller1", "root->cliente1"
-    m_poss = re.search(r'(?:possessed\s+by\s+|impersonat(?:ed|ing)\s+by\s+|origin_user=|actor=)([a-zA-Z0-9._-]+)', extra_text or '', re.I)
+    m_poss = re.search(r'(?:possessed\s+by\s+|impersonat(?:ed|ing)\s+by\s+|origin_user=|creator=|actor=)([a-zA-Z0-9._-]+)', extra_text or '', re.I)
     if m_poss:
         actor_user = m_poss.group(1)
-    elif 'root' in low and effective_user and effective_user.lower() != 'root' and ('possessed' in low or 'whostmgrd' in low):
+    elif is_possessed and 'root' in low and effective_user and effective_user.lower() != 'root':
         actor_user = 'root'
 
     role = 'user'
@@ -628,22 +641,33 @@ def main():
             for raw_line in open_log_lines(path):
                 line_exact = raw_line.rstrip('\r\n')
                 m = DA_LOGIN_REGEX.match(line_exact)
-                if not m:
+                m2 = DA_LOGIN_V2_REGEX.match(line_exact) if not m else None
+                m3 = DA_LOGIN_FAIL_ATTEMPTS_RE.match(line_exact) if (not m and not m2) else None
+                if m:
+                    date_str, peer_ip, user_f, res, tail = m.groups()
+                    if '|' in user_f:
+                        actor, eff_user = user_f.split('|', 1)
+                        role = 'reseller/admin (login_as)'
+                    else:
+                        actor, eff_user, role = user_f, user_f, 'user'
+                    is_success = 'success' in res.lower()
+                elif m2:
+                    date_str, peer_ip, res, eff_user, via_actor, tail = m2.groups()
+                    actor = via_actor or eff_user
+                    role = 'reseller/admin (via)' if via_actor and via_actor != eff_user else ('root' if actor.lower() == 'admin' else 'user')
+                    is_success = res.lower() == 'successful'
+                elif m3:
+                    date_str, peer_ip, tail = m3.groups()
+                    actor, eff_user, role, is_success = '(desconocido)', '(desconocido)', 'user', False
+                else:
                     continue
-                date_str, peer_ip, user_f, res, tail = m.groups()
+
                 try:
                     t_log = dt.datetime.strptime(date_str, '%Y:%m:%d-%H:%M:%S')
                 except ValueError:
                     continue
                 if not (since <= t_log <= now):
                     continue
-
-                # En DirectAdmin "reseller|user" indica login_as / suplantación
-                if '|' in user_f:
-                    actor, eff_user = user_f.split('|', 1)
-                    role = 'reseller/admin (login_as)'
-                else:
-                    actor, eff_user, role = user_f, user_f, 'user'
 
                 ip_info = extract_ip_chain(peer_ip, line_exact)
                 if not matches_user_filter(target_user, actor, eff_user):
@@ -655,7 +679,7 @@ def main():
                 ip_conn_activity[ip_info['connection_ip']] += 1
                 actor_lbl = "%s -> %s (%s)" % (actor, eff_user, role) if actor != eff_user else eff_user
                 key = "%s desde %s" % (actor_lbl, format_ip_label(ip_info))
-                if 'success' in res.lower():
+                if is_success:
                     successful_panel_logins[key] += 1
                 else:
                     failed_panel_logins[key] += 1
@@ -741,7 +765,10 @@ def main():
                     unknown_sessions.add(sid)
 
                 sensitive = bool(re.search(
-                    r'(?:fileman|upload|email|passwd|password|mysql|cron|terminal|backup|create_user_session|sso|path=form|login|api)',
+                    r'(?:fileman|upload|email|passwd|password|mysql|cron|terminal|backup|create_user_session|sso|path=form|login|api|'
+                    r'zoneedit|mass_edit_zone|add_zone_record|edit_zone_record|remove_zone_record|delete_zone_record|'
+                    r'savezone|resetzone|addsubdomain|delsubdomain|addaddondomain|deladdondomain|addparkeddomain|unpark|'
+                    r'execute/dns/|execute/subdomain/|execute/addondomain/|execute/parkeddomain/)',
                     uri + ' ' + rest, re.I
                 ))
                 if not sensitive and not target_user and not target_ip:

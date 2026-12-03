@@ -35,6 +35,8 @@ import zlib
 
 try:
     import lzma
+    if not hasattr(lzma, 'open'):
+        lzma = None
 except ImportError:
     lzma = None
 
@@ -65,7 +67,7 @@ EPOCH = dt.datetime(1970, 1, 1)
 CPANEL_LOG_REGEX = re.compile(
     r'^(\S+)\s+(\S+)\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+([^"\s]+)(?:\s+HTTP/[0-9.]+)?"\s+(\d{3})\s+(\S+)(.*)$'
 )
-DA_SYSTEM_DATE_REGEX = re.compile(r'^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d)\s+(.*)$')
+DA_SYSTEM_DATE_REGEX = re.compile(r'^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d):?\s+(.*)$')
 
 DNS_KEYWORDS_REGEX = re.compile(
     r'(?:mass_edit_zone|add_zone_record|edit_zone_record|remove_zone_record|delete_zone_record|'
@@ -613,12 +615,16 @@ def inspect_physical_zone_file(domain, target_search=None):
             search_terms.append(parts[0])
         if target_search:
             search_terms.append(target_search)
-        if search_terms:
-            for zline in content.splitlines():
-                zline_s = zline.strip()
-                if not zline_s or zline_s.startswith(';') or zline_s.startswith('$'):
-                    continue
+
+        for zline in content.splitlines():
+            zline_s = zline.strip()
+            if not zline_s or zline_s.startswith(';') or zline_s.startswith('$'):
+                continue
+            if search_terms:
                 if any(re.search(r'\b' + re.escape(sterm) + r'\b', zline_s, re.I) for sterm in search_terms):
+                    info['records'].append(zline_s)
+            else:
+                if re.search(r'\sIN\s+(?:A|AAAA|CNAME|MX|TXT|SRV|NS)\s', zline_s, re.I):
                     info['records'].append(zline_s)
     except Exception:
         pass
@@ -970,9 +976,14 @@ def main():
         domains_to_check.add(d)
 
     physical_zones = {}
+    seen_zone_paths = set()
     for dom in domains_to_check:
         p_info = inspect_physical_zone_file(dom, target_search=search_term)
-        if p_info['file_exists']:
+        if p_info['file_exists'] and p_info['path']:
+            rp = os.path.realpath(p_info['path'])
+            if rp in seen_zone_paths:
+                continue
+            seen_zone_paths.add(rp)
             physical_zones[dom] = p_info
 
     # .lastlogin

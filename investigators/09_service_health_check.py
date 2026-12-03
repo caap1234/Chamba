@@ -32,6 +32,8 @@ import time
 
 try:
     import lzma
+    if not hasattr(lzma, 'open'):
+        lzma = None
 except ImportError:
     lzma = None
 import os
@@ -527,6 +529,10 @@ def check_essential_services(server_type, evidence):
                 state = windows_states[int(match.group(1))]
         elif not is_windows():
             value = stdout.strip()
+            if code == 0 and value:
+                state = value
+            elif code in (3, 4) and not stderr.strip():
+                state = value or 'inactive'
             if (code == 0 and value == 'active' or code == 3 and
                     value in ('inactive', 'failed', 'activating', 'deactivating', 'maintenance')):
                 state = value

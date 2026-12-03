@@ -43,6 +43,8 @@ except NameError:
 
 try:
     import lzma
+    if not hasattr(lzma, 'open'):
+        lzma = None
 except ImportError:
     lzma = None
 
