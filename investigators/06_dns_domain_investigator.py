@@ -16,7 +16,7 @@ y analiza discrepancias de propagación entre resolvers.
 Incluye sección de evidencia con líneas de resolución DNS crudas para Iris.
 """
 
-from __future__ import print_function, absolute_import, division
+from __future__ import print_function, absolute_import, division, unicode_literals
 
 import argparse
 import bz2
@@ -465,14 +465,14 @@ def main():
         success = (code == 0 and dns_status in (None, 'NOERROR', 'NXDOMAIN')
                    and not diagnostic_error)
         evidence.extend(['', '%s | %s | %s | %s' % (tool, name, qtype, server or 'resolver del sistema'),
-                         'Código de salida: %s | Estado DNS: %s' % (code, dns_status or '-'),
+                         u'Código de salida: %s | Estado DNS: %s' % (code, dns_status or '-'),
                          'stdout'])
         evidence.extend(stdout.splitlines())
         if stderr:
             evidence.append('stderr')
             evidence.extend(stderr.splitlines())
         if not success:
-            findings.append('%s %s vía %s: consulta fallida (código %s, estado %s)' %
+            findings.append(u'%s %s vía %s: consulta fallida (código %s, estado %s)' %
                             (name, qtype, server or 'sistema', code, dns_status or '-'))
             return None
         if qtype in ('A', 'AAAA'):

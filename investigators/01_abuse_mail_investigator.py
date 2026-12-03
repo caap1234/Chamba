@@ -1,7 +1,7 @@
 #!/bin/sh
 # -*- coding: utf-8 -*-
 ''''exec "$(command -v python3 || { test -x /usr/local/cpanel/3rdparty/bin/python3 && echo /usr/local/cpanel/3rdparty/bin/python3; } || command -v python || echo python)" "$0" "$@" # '''
-from __future__ import print_function, absolute_import, division
+from __future__ import print_function, absolute_import, division, unicode_literals
 """
 01. Abuse Mail Investigator
 Plataformas: cPanel & DirectAdmin

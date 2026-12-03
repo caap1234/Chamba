@@ -15,7 +15,7 @@ Extrae metadatos del sistema, timestamps (UTC y Local), hashes MD5/SHA256,
 permisos, dueños y fragmentos completos de logs como prueba fehaciente.
 """
 
-from __future__ import print_function, absolute_import, division
+from __future__ import print_function, absolute_import, division, unicode_literals
 
 import argparse
 import collections
@@ -452,7 +452,7 @@ def main():
     for (path, addresses), raw in zip(sources, raw_lines):
         grouped.setdefault(path, []).append(raw)
         if addresses['connection_ip'] or addresses['origin_ip']:
-            analysis = '%s | XFF declarado cuando está presente | %s' % (path, address_summary(addresses))
+            analysis = u'%s | XFF declarado cuando está presente | %s' % (path, address_summary(addresses))
             if analysis not in findings:
                 findings.append(analysis)
     for path, lines in grouped.items():

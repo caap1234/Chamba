@@ -15,7 +15,7 @@ que impacten o deriven de incidentes de seguridad.
 Incluye sección de evidencia con líneas completas listas para Iris.
 """
 
-from __future__ import print_function, absolute_import, division
+from __future__ import print_function, absolute_import, division, unicode_literals
 
 import argparse
 import gzip
@@ -465,7 +465,7 @@ def get_network_exposure(evidence, errors):
             command = ['netstat', '-tanp']
             code, output, stderr = run_cmd(command)
     if code:
-        errors.append('%s: código %s %s' % (tool, code, stderr))
+        errors.append(u'%s: código %s %s' % (tool, code, stderr))
         return [], [], collections.Counter()
     ports, smtp = [], []
     peers = collections.Counter()
