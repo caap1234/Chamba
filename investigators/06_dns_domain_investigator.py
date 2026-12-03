@@ -16,101 +16,384 @@ y analiza discrepancias de propagación entre resolvers.
 Incluye sección de evidencia con líneas de resolución DNS crudas para Iris.
 """
 
+from __future__ import print_function, absolute_import, division
+
 import argparse
+import bz2
+import contextlib
+import glob
+import gzip
+import os
+import zlib
 import datetime as dt
 import io
+import itertools
+import locale
+import tempfile
+import time
 import json
-import os
 import platform
 import re
 import socket
 import subprocess
 import sys
-import urllib.request
+from contextlib import closing
 
-KNOWN_CDNS = {
-    'cloudflare': ['104.16.', '104.17.', '104.18.', '104.19.', '104.20.', '104.21.', '172.67.', '162.159.'],
-    'sucuri': ['192.88.134.', '192.88.135.', '185.93.228.', '185.93.229.', '185.93.230.', '185.93.231.'],
-    'akamai': ['23.', '104.'],
-    'fastly': ['151.101.']
-}
+try:
+    import lzma
+except ImportError:
+    lzma = None
+
+try:
+    from urllib.request import Request, urlopen
+except ImportError:
+    from urllib2 import Request, urlopen
+
+try:
+    prompt = raw_input
+    text_type = unicode
+except NameError:
+    prompt = input
+    text_type = str
+
+
+SECRET_KEY = (
+    r'(?:[\w.-]*[_.-])?(?:pass(?:word|wd|phrase)?|pwd|'
+    r'access[_-]?token|refresh[_-]?token|token|secret|api[_-]?key|'
+    r'client[_-]?secret|authorization|set-cookie|cookie|credentials?|'
+    r'private[_-]?key|access[_-]?key|auth[_-]?token|encodedcommand|session[_-]?id|signature|dsn)'
+)
+SECRET_VALUE = r'''"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s&;,"'<>]+'''
+SECRET_ASSIGN = re.compile(
+    r'(?i)(?<![\w.-])((?:--?)?' + SECRET_KEY +
+    r'["\']?[ \t]*(?:=|:|%3[dDaA])[ \t]*|(?<!\w)--?' +
+    SECRET_KEY + r'[ \t]+)(?:' + SECRET_VALUE + r')'
+)
+
+
+def redact(line):
+    line = re.sub(r'(?i)(\b(?:authorization|proxy-authorization)["\']?\s*[:=]\s*["\']?)'
+                  r'(?:basic|bearer)\s+[^\s"\',;]+', r'\1[REDACTED]', line)
+    line = re.sub(r'(?i)(\b(?:set-cookie|cookie):[ \t]*)[^\r\n]+',
+                  r'\1[REDACTED]', line)
+    line = SECRET_ASSIGN.sub(r'\1[REDACTED]', line)
+    line = re.sub(r'(?i)(\b(?:bearer|basic)[ \t]+)[a-z0-9._/+~-]{12,}=*',
+                  r'\1[REDACTED]', line)
+    line = re.sub(r'(?i)\bcpsess\d+\b', 'cpsess[REDACTED]', line)
+    line = re.sub(r'(?i)([a-z][a-z0-9+.-]*://)[^/\s@"\']+@',
+                  r'\1[REDACTED]@', line)
+    line = re.sub(r'(?i)(\b(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]*?'
+                  r'\s[-/](?:e|enc|encodedcommand)\s+)(?:' + SECRET_VALUE + r')',
+                  r'\1[REDACTED]', line)
+    return line
+
+
+def as_text(value):
+    if isinstance(value, text_type):
+        return value
+    return value.decode('utf-8', 'replace')
+
+
+def report(tool, title, findings, evidence):
+    lines = ['IRIS SOC Abuse Sync', 'Fuente o herramienta de investigación', tool,
+             '', 'Título/resumen de consulta', title, '', 'Hallazgos principales']
+    lines.extend(findings)
+    lines.extend(['', 'Detalles forenses y evidencia'])
+    lines.extend(evidence)
+    return u'\n'.join(redact(as_text(line)) for line in lines) + u'\n'
+
+
+def emit(content, output=None):
+    if output:
+        try:
+            with io.open(output, 'w', encoding='utf-8', newline='') as stream:
+                stream.write(content)
+            return
+        except (IOError, OSError) as exc:
+            message = redact(u'Error al guardar el reporte (%s)\n' % as_text(str(exc)))
+            sys.stderr.write(message.encode('utf-8') if sys.version_info[0] == 2 else message)
+    if sys.version_info[0] == 2:
+        sys.stdout.write(content.encode('utf-8'))
+    elif hasattr(sys.stdout, 'buffer'):
+        sys.stdout.flush()
+        sys.stdout.buffer.write(content.encode('utf-8'))
+    else:
+        sys.stdout.write(content)
+
+def run_command(command, timeout=8, encoding=None, env=None):
+    """Devuelve código, stdout y stderr. -1 indica fallo de ejecución."""
+    encoding = encoding or locale.getpreferredencoding(False) or 'utf-8'
+    try:
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env)
+            clock = getattr(time, 'monotonic', time.time)
+            deadline = clock() + timeout
+            while process.poll() is None and clock() < deadline:
+                time.sleep(0.03)
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    if process.poll() is None:
+                        raise
+                process.wait()
+                return -1, '', 'Tiempo de espera agotado'
+            stdout.seek(0)
+            stderr.seek(0)
+            return (process.returncode, stdout.read().decode(encoding, 'replace'),
+                    stderr.read().decode(encoding, 'replace'))
+    except (IOError, OSError) as exc:
+        return -1, '', as_text(str(exc))
+
+def ip_key(value):
+    """Normaliza literales IP. Python 2 en Windows puede carecer de inet_pton."""
+    if not value:
+        return None
+    value = value.strip()
+    if ':' not in value:
+        octets = value.split('.')
+        if len(octets) != 4 or any(not re.match(r'^(?:0|[1-9][0-9]{0,2})\Z', n)
+                                  or int(n) > 255 for n in octets):
+            return None
+        return 4, tuple(int(n) for n in octets)
+    if '.' in value:
+        prefix, tail = value.rsplit(':', 1)
+        ipv4 = ip_key(tail)
+        if not ipv4:
+            return None
+        a, b, c, d = ipv4[1]
+        value = '%s:%x:%x' % (prefix, a * 256 + b, c * 256 + d)
+    if '::' in value:
+        left, right = value.split('::', 1)
+        left = left.split(':') if left else []
+        right = right.split(':') if right else []
+        missing = 8 - len(left) - len(right)
+        if missing < 1:
+            return None
+        groups = left + ['0'] * missing + right
+    else:
+        groups = value.split(':')
+    if len(groups) != 8 or any(not re.match(r'^[0-9a-fA-F]{1,4}\Z', g) for g in groups):
+        return None
+    return 6, tuple(int(g, 16) for g in groups)
+
+
+def address_fields(peer, forwarded):
+    connection = peer if ip_key(peer) else None
+    chain = [item.strip() for item in forwarded.split(',')] if forwarded else []
+    valid_chain = bool(chain) and all(ip_key(item) is not None for item in chain)
+    return {'connection_ip': connection,
+            'proxy_ips': chain[1:] if valid_chain else [],
+            'origin_ip': chain[0] if valid_chain else connection}
+
+
+def address_summary(addresses):
+    return ('connection_ip=%s proxy_ips=%s origin_ip=%s' %
+            (addresses['connection_ip'] or '-', ','.join(addresses['proxy_ips']) or '-',
+             addresses['origin_ip'] or '-'))
+
+
+def forwarded_header(line):
+    match = re.search(r'(?i)\b(?:x-forwarded-for|xff)["\']?\s*[:=]\s*'
+                      r'(?:"([^"]*)"|\[([^\]]*)\]|([^\s,;"]+(?:[ \t]*,[ \t]*[^\s,;"]*)*))',
+                      line)
+    return next((value for value in match.groups() if value is not None), '') if match else ''
+
+
+ROTATED_SUFFIX = re.compile(
+    r'^(?:(?:[.-]\d+(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
+    re.I
+)
+
+
+def log_paths(patterns, errors, seen=None, include_rotations=False):
+    seen = set() if seen is None else seen
+    for pattern in patterns:
+        literal = not glob.has_magic(pattern)
+        if literal and include_rotations:
+            matches = [path for path in glob.glob(pattern + '*')
+                       if ROTATED_SUFFIX.match(path[len(pattern):])]
+        else:
+            matches = glob.glob(pattern)
+        if not matches and literal:
+            errors.append('%s: sin archivos' % pattern)
+        for path in sorted(matches):
+            if path.lower().endswith('.offset') or os.path.isdir(path):
+                continue
+            key = os.path.normcase(os.path.realpath(path))
+            if key in seen:
+                continue
+            if not os.path.isfile(path):
+                errors.append('%s: no es un archivo regular accesible' % path)
+                continue
+            seen.add(key)
+            yield path
+
+
+@contextlib.contextmanager
+def open_log(path):
+    suffix = path.lower().rsplit('.', 1)[-1]
+    if suffix == 'xz' and lzma is None:
+        # Python 2.7 no incluye lzma. xz es un ejecutable opcional, sin shell.
+        with tempfile.TemporaryFile() as errors:
+            with io.open(path, 'rb') as source:
+                process = subprocess.Popen(['xz', '-dc'], stdin=source,
+                                           stdout=subprocess.PIPE, stderr=errors)
+            try:
+                yield (as_text(line) for line in process.stdout)
+                for _ in process.stdout:
+                    pass
+                if process.wait():
+                    errors.seek(0)
+                    raise IOError(as_text(errors.read()))
+            finally:
+                process.stdout.close()
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        return
+    openers = {'gz': gzip.open, 'bz2': bz2.BZ2File}
+    if lzma is not None:
+        openers['xz'] = lzma.open
+    with contextlib.closing(openers.get(suffix, io.open)(path, 'rb')) as stream:
+        yield (as_text(line) for line in stream)
 
 
 def get_local_server_ips():
-    """Obtiene todas las IPs locales asociadas a las interfaces del servidor."""
     ips = set()
     try:
-        hostname = socket.gethostname()
-        _, _, host_ips = socket.gethostbyname_ex(hostname)
-        ips.update(host_ips)
-    except Exception:
+        ips.update(item[4][0].split('%', 1)[0]
+                   for item in socket.getaddrinfo(socket.gethostname(), None))
+    except socket.error:
         pass
-
-    # Intentar leer ip addr o ifconfig en Linux
-    if platform.system() != 'Windows':
-        try:
-            res = subprocess.run(['ip', 'addr'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3)
-            if res.returncode == 0:
-                for match in re.finditer(r'inet\s+([0-9.]+)/\d+', res.stdout):
-                    ips.add(match.group(1))
-        except Exception:
-            pass
-    return ips
+    commands = ([['ipconfig']] if platform.system() == 'Windows'
+                else [['ip', 'addr'], ['ifconfig']])
+    for command in commands:
+        code, stdout, _ = run_command(command, timeout=3)
+        if code:
+            continue
+        for line in stdout.splitlines():
+            match = re.match(r'\s*inet6?\s+(?:addr:\s*)?([^\s/]+)', line)
+            if not match and command[0] == 'ipconfig':
+                match = re.search(r'\bIPv[46]\b[^:]*:\s*(\S+)', line, re.I)
+            if match:
+                ips.add(match.group(1).split('%', 1)[0].split('(', 1)[0])
+        break
+    return {ip for ip in ips if ip_key(ip)}
 
 
 def execute_dns_query(domain, qtype, server=None):
-    """Ejecuta consulta DNS utilizando dig o nslookup nativo."""
-    cmd = []
-    is_windows = platform.system() == 'Windows'
-    has_dig = False
+    """Devuelve el comando y sus tres resultados, incluidos los diagnósticos."""
+    dig = ['dig', '+time=3', '+tries=1', '+noall', '+comments', '+answer']
+    if server:
+        dig.append('@' + server)
+    dig.extend(['-q', domain, '-t', qtype])
+    result = run_command(dig)
+    if result[0] != -1:
+        return dig, result
+    nslookup = ['nslookup', '-type=' + qtype, domain]
+    if server:
+        nslookup.append(server)
+    return nslookup, run_command(nslookup)
 
-    if not is_windows:
-        try:
-            check_dig = subprocess.run(['which', 'dig'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            has_dig = (check_dig.returncode == 0)
-        except Exception:
-            has_dig = False
 
-    if has_dig:
-        cmd = ['dig', '+nocmd', '+noall', '+answer']
-        if server:
-            cmd.append('@' + server)
-        cmd.extend([domain, qtype])
-    else:
-        cmd = ['nslookup', '-type=' + qtype, domain]
-        if server:
-            cmd.append(server)
+def answer_ips(output, tool, qtype):
+    family = 4 if qtype == 'A' else 6
+    found = {}
+    in_answer = False
+    address_block = False
+    for line in output.splitlines():
+        if tool == 'dig':
+            fields = line.split()
+            values = (fields[4:5] if len(fields) == 5 and fields[1].isdigit()
+                      and fields[2:4] == ['IN', qtype] else [])
+        else:
+            # El encabezado Server/Address precede al bloque Name/Addresses.
+            if re.match(r'^\s*(?:name|nombre|nom|nome)\s*:', line, re.I):
+                in_answer = True
+            match = re.match(u'^\\s*(?:address(?:es)?|direcci[oó]n(?:es)?|adresses?|'
+                             u'endere[cç]os?)\\s*:\\s*(.*)$', line, re.I)
+            record = re.match(r'^\s*\S+\s+has\s+(?:IPv6\s+)?address\s+(\S+)\s*$', line, re.I)
+            if record:
+                values = [record.group(1)]
+                address_block = False
+            elif in_answer and match:
+                values = match.group(1).split()
+                address_block = True
+            elif address_block and line[:1].isspace() and line.strip():
+                values = line.split()
+                address_block = all(ip_key(value) for value in values)
+                if not address_block:
+                    values = []
+            else:
+                values = []
+                address_block = False
+        for value in values:
+            key = ip_key(value)
+            if key and key[0] == family:
+                found.setdefault(key, value)
+    return sorted(found.values())
 
-    try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)
-        raw_output = proc.stdout.strip()
-        return raw_output, cmd
-    except Exception as e:
-        return ("ERROR ejecutando DNS: %s" % e, cmd)
+
+def cdn_hint(address):
+    key = ip_key(address)
+    if not key or key[0] != 4:
+        return None
+    a, b, c, _ = key[1]
+    if (a == 104 and 16 <= b <= 31
+            or (a, b) in ((172, 67), (162, 159))):
+        return 'Cloudflare'
+    if (a, b) == (151, 101):
+        return 'Fastly'
+    if (a, b, c) in ((192, 88, 134), (192, 88, 135)) or (
+            (a, b) == (185, 93) and 228 <= c <= 231):
+        return 'Sucuri'
+    return None
 
 
 def query_ip_info(ip_addr):
-    """Consulta información de ASN, ISP y País usando API ligera pública."""
-    if not ip_addr or ip_addr.startswith('127.') or ip_addr.startswith('10.') or ip_addr.startswith('192.168.'):
-        return {'isp': 'IP Privada / Local', 'org': 'Local', 'country': 'N/A'}
+    if not ip_key(ip_addr):
+        return {}
+    if re.match(r'^(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|'
+                r'::1$|f[cd]|fe[89ab])', ip_addr, re.I):
+        return {'isp': 'IP privada o local'}
     try:
         url = "http://ip-api.com/json/%s?fields=status,country,isp,org,as,query" % ip_addr
-        req = urllib.request.Request(url, headers={'User-Agent': 'Neubox-Abuse-Investigator/1.0'})
-        with urllib.request.urlopen(req, timeout=4) as response:
+        req = Request(url, headers={'User-Agent': 'Neubox-Abuse-Investigator/1.0'})
+        with closing(urlopen(req, timeout=4)) as response:
             data = json.loads(response.read().decode('utf-8'))
-            if data.get('status') == 'success':
-                return data
-    except Exception:
-        pass
-    return {}
+            return data if data.get('status') == 'success' else {}
+    except (IOError, OSError, ValueError):
+        return {}
+
+
+
+def append_log_evidence(paths, findings, evidence, limit):
+    if not paths or limit == 0:
+        return
+    errors = []
+    for path in log_paths([item.strip() for item in paths.split(',') if item.strip()],
+                          errors, include_rotations=True):
+        evidence.extend(['', 'Log | %s' % path])
+        try:
+            with open_log(path) as stream:
+                for line in itertools.islice(stream, limit):
+                    raw = line.rstrip('\r\n')
+                    evidence.append(raw)
+                    forwarded = forwarded_header(raw)
+                    if forwarded:
+                        first = raw.split(None, 1)
+                        addresses = address_fields(first[0] if first else None, forwarded)
+                        if addresses['origin_ip']:
+                            findings.append('%s | XFF declarado | %s' %
+                                            (path, address_summary(addresses)))
+        except (IOError, OSError, EOFError, ValueError, zlib.error,
+                lzma.LZMAError if lzma is not None else IOError) as exc:
+            errors.append('%s: %s' % (path, as_text(str(exc))))
+    evidence.extend('Lectura: %s' % error for error in errors)
 
 
 def main():
-    if (getattr(sys.stdout, 'encoding', None) or '').lower() != 'utf-8' and hasattr(sys.stdout, 'buffer'):
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-    if (getattr(sys.stderr, 'encoding', None) or '').lower() != 'utf-8' and hasattr(sys.stderr, 'buffer'):
-        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-
     epilog = (
         "Ejemplos de ejecución directa en terminal (One-liner):\n"
         "  python3 <(wget -qO- https://raw.githubusercontent.com/caap1234/Chamba/main/investigators/06_dns_domain_investigator.py) --domain misitio.com\n"
@@ -123,6 +406,9 @@ def main():
     )
     parser.add_argument('--domain', help='Nombre de dominio a auditar (ej. empresa.com)')
     parser.add_argument('--resolvers', default='8.8.8.8,1.1.1.1', help='Lista de resolvers DNS separados por coma')
+    parser.add_argument('--check-local-ip', action='store_true', help='Comparar A y AAAA con las interfaces locales')
+    parser.add_argument('--log-files', help='Logs complementarios separados por coma')
+    parser.add_argument('--max-log-lines', type=int, default=15, help='Máximo por log complementario')
     parser.add_argument('--output', help='Ruta para guardar el reporte')
     parser.add_argument('--interactive', action='store_true', help='Modo interactivo')
 
@@ -133,7 +419,7 @@ def main():
         print("Selecciona cómo deseas ejecutar:")
         print("  1) Asistente interactivo guiado (Ingresar dominio) [Recomendado]")
         print("  2) Ver ayuda completa y opciones de comando (--help)")
-        opt = input("Opción [1-2, def: 1]: ").strip()
+        opt = prompt("Opción [1-2, def: 1]: ").strip()
         if opt == '2':
             parser.print_help()
             sys.exit(0)
@@ -141,163 +427,91 @@ def main():
             sys.argv.append('--interactive')
 
     args = parser.parse_args()
+    if args.max_log_lines < 0:
+        parser.error('El límite de líneas debe ser no negativo')
 
     domain = args.domain
     if not domain:
         if sys.stdin.isatty():
-            domain = input("Ingresa el dominio a investigar (ej. cliente.com): ").strip()
+            domain = prompt("Ingresa el dominio a investigar (ej. cliente.com): ").strip()
         else:
             print("[!] Debes especificar --domain", file=sys.stderr)
             sys.exit(1)
 
-    domain = domain.lower().strip().rstrip('/')
+    try:
+        domain = as_text(domain).lower().strip().rstrip('/').encode('idna').decode('ascii')
+    except UnicodeError:
+        parser.error('Dominio inválido')
+    if not re.match(r'^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.?\Z', domain):
+        parser.error('Dominio inválido')
+    resolvers = [item.strip() for item in args.resolvers.split(',') if item.strip()]
+    if any(not ip_key(item) for item in resolvers):
+        parser.error('Los resolvers deben ser direcciones IP')
+    primary = resolvers[0] if resolvers else None
+    evidence, findings = [], []
+    answers = {}
 
-    resolvers = [r.strip() for r in args.resolvers.split(',') if r.strip()]
-    local_ips = get_local_server_ips()
-    now = dt.datetime.now()
+    def collect(name, qtype, server):
+        command, (code, stdout, stderr) = execute_dns_query(name, qtype, server)
+        tool = command[0]
+        status = re.search(r'\bstatus:\s*([A-Z]+)', stdout) if tool == 'dig' else None
+        dns_status = status.group(1) if status else None
+        if tool == 'nslookup' and re.search(r'\b(?:NXDOMAIN|non-existent domain)\b',
+                                             stdout + stderr, re.I):
+            dns_status = 'NXDOMAIN'
+        diagnostic_error = re.search(r'(?i)\b(?:SERVFAIL|REFUSED|FORMERR|NOTIMP|'
+                                     r'timed?\s*out|no servers could be reached|'
+                                     r'communications error|connection refused)\b', stderr)
+        success = (code == 0 and dns_status in (None, 'NOERROR', 'NXDOMAIN')
+                   and not diagnostic_error)
+        evidence.extend(['', '%s | %s | %s | %s' % (tool, name, qtype, server or 'resolver del sistema'),
+                         'Código de salida: %s | Estado DNS: %s' % (code, dns_status or '-'),
+                         'stdout'])
+        evidence.extend(stdout.splitlines())
+        if stderr:
+            evidence.append('stderr')
+            evidence.extend(stderr.splitlines())
+        if not success:
+            findings.append('%s %s vía %s: consulta fallida (código %s, estado %s)' %
+                            (name, qtype, server or 'sistema', code, dns_status or '-'))
+            return None
+        if qtype in ('A', 'AAAA'):
+            return [] if dns_status == 'NXDOMAIN' else answer_ips(stdout, tool, qtype)
+        return []
 
-    # Tipos de registro a auditar
-    qtypes = ['A', 'AAAA', 'NS', 'MX', 'TXT', 'SOA']
-    dns_results = {}
-    raw_evidence_lines = []
-
-    # Consultar primer resolver
-    primary_resolver = resolvers[0] if resolvers else None
-    for qt in qtypes:
-        out_text, cmd_used = execute_dns_query(domain, qt, server=primary_resolver)
-        dns_results[qt] = out_text
-        if out_text:
-            raw_evidence_lines.append("# Consulta: %s" % " ".join(cmd_used))
-            for l in out_text.splitlines():
-                if l.strip():
-                    raw_evidence_lines.append(l.strip())
-
-    # También verificar TXT específico de DMARC (_dmarc.dominio)
-    dmarc_out, dmarc_cmd = execute_dns_query('_dmarc.' + domain, 'TXT', server=primary_resolver)
-    if dmarc_out:
-        raw_evidence_lines.append("# Consulta DMARC: %s" % " ".join(dmarc_cmd))
-        for l in dmarc_out.splitlines():
-            if l.strip():
-                raw_evidence_lines.append(l.strip())
-
-    # Extraer IPs tipo A
-    resolved_ips = re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', dns_results.get('A', ''))
-    # Filtrar IPs que no sean el resolver
-    hosting_ips = [ip for ip in resolved_ips if ip != primary_resolver]
-
-    # Verificar si apunta a este servidor
-    is_pointing_local = any(ip in local_ips for ip in hosting_ips)
-
-    # Detectar CDN
-    detected_cdn = None
-    for ip in hosting_ips:
-        for cdn, prefixes in KNOWN_CDNS.items():
-            if any(ip.startswith(pref) for pref in prefixes):
-                detected_cdn = cdn.upper()
-                break
-
-    # Obtener ASN/ISP de la primera IP
-    ip_info = {}
-    if hosting_ips:
-        ip_info = query_ip_info(hosting_ips[0])
-
-    # Comparación entre múltiples resolvers para detectar inconsistencias de propagación
-    discrepancies = []
-    if len(resolvers) > 1:
-        base_a = dns_results.get('A', '')
-        for alt_res in resolvers[1:]:
-            alt_out, _ = execute_dns_query(domain, 'A', server=alt_res)
-            alt_ips = re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', alt_out)
-            alt_hosting_ips = [ip for ip in alt_ips if ip != alt_res]
-            if set(alt_hosting_ips) != set(hosting_ips):
-                discrepancies.append(
-                    "Diferencia en registro A con %s: %s (vs %s en %s)" % (
-                        alt_res, ",".join(alt_hosting_ips), ",".join(hosting_ips), primary_resolver
-                    )
-                )
-
-    # Construir Reporte
-    out = []
-    out.append("=" * 80)
-    out.append("06. DNS & DOMAIN INVESTIGATOR — REPORTE DE AUDITORÍA DE DOMINIO")
-    out.append("=" * 80)
-    out.append("Dominio auditado: %s" % domain)
-    out.append("Fecha de consulta: %s" % now.strftime('%Y-%m-%d %H:%M:%S'))
-    out.append("Resolver primario: %s" % (primary_resolver or 'Sistema Local'))
-    out.append("-" * 80)
-    out.append("ANÁLISIS DE INFRAESTRUCTURA Y HOSTING:")
-    out.append("  IP(s) A de Hosting:   %s" % (", ".join(hosting_ips) if hosting_ips else "No resuelto"))
-    if ip_info:
-        out.append("  Proveedor / ASN:      %s (%s)" % (ip_info.get('isp', 'N/A'), ip_info.get('as', 'N/A')))
-        out.append("  País de Servidor:     %s" % ip_info.get('country', 'N/A'))
-    if detected_cdn:
-        out.append("  [!] Servicio Proxy/CDN: DETECTADO (%s)" % detected_cdn)
-        out.append("      La IP real del servidor de origen está oculta detrás de la CDN.")
-    if hosting_ips:
-        if is_pointing_local:
-            out.append("  [OK] El dominio APUNTA a este servidor local (%s)." % hosting_ips[0])
-        else:
-            out.append("  [!] ALERTA: El dominio NO apunta a las IPs de este servidor local.")
-            out.append("      (¿Cuenta migrada, DNS externo o sitio alojado en otro proveedor?)")
-    out.append("=" * 80)
-
-    # Secciones detalladas de registros
-    out.append("\nREGISTROS DE SERVIDORES DE NOMBRE (NS):")
-    out.append("-" * 80)
-    out.append(dns_results.get('NS', 'Sin registros NS encontrados').strip() or 'Sin datos')
-
-    out.append("\nREGISTROS DE CORREO (MX):")
-    out.append("-" * 80)
-    out.append(dns_results.get('MX', 'Sin registros MX encontrados').strip() or 'Sin datos')
-
-    out.append("\nREGISTROS TXT (POLÍTICAS SPF / VERIFICACIONES):")
-    out.append("-" * 80)
-    txt_content = dns_results.get('TXT', '').strip()
-    out.append(txt_content if txt_content else 'Sin registros TXT')
-
-    if dmarc_out:
-        out.append("\nREGISTRO DMARC (_dmarc):")
-        out.append("-" * 80)
-        out.append(dmarc_out.strip())
-
-    if discrepancies:
-        out.append("\n" + "=" * 80)
-        out.append("[!] DISCREPANCIAS O FALTA DE PROPAGACIÓN ENTRE RESOLVERS:")
-        out.append("-" * 80)
-        for d in discrepancies:
-            out.append("  * " + d)
-
-    # ==============================================================================
-    # SECCIÓN DE EVIDENCIA PARA IRIS (LÍNEAS CRUDAS DE RESOLUCIÓN DNS)
-    # ==============================================================================
-    out.append("\n" + "=" * 80)
-    out.append("EVIDENCIA PARA IRIS (RESOLUCIÓN DNS CRUDA / RAW OUTPUT)")
-    out.append("Copiar y pegar las siguientes líneas directamente en el ticket de IRIS:")
-    out.append("=" * 80)
-    if raw_evidence_lines:
-        for idx, line in enumerate(raw_evidence_lines[:25], 1):
-            out.append("[%02d] %s" % (idx, line))
-    else:
-        out.append("(No se obtuvieron líneas crudas de DNS)")
-
-    out.append("\n" + "=" * 80)
-    out.append("FIN DEL REPORTE")
-    out.append("=" * 80)
-
-    result_text = "\n".join(out) + "\n"
-
-    if args.output:
-        try:
-            with open(args.output, 'w', encoding='utf-8') as fh:
-                fh.write(result_text)
-            print("[+] Reporte de DNS guardado en: %s" % args.output)
-        except OSError as e:
-            print("[!] Error al guardar archivo: %s" % e, file=sys.stderr)
-            print(result_text)
-    else:
-        print(result_text)
+    for qtype in ('A', 'AAAA', 'NS', 'MX', 'TXT', 'SOA'):
+        answers[qtype] = collect(domain, qtype, primary)
+    collect('_dmarc.' + domain.rstrip('.'), 'TXT', primary)
+    hosting = []
+    for qtype in ('A', 'AAAA'):
+        values = answers[qtype]
+        findings.append('%s: %s' % (qtype, ', '.join(values or []) or
+                                   ('sin respuesta válida' if values is None else 'sin direcciones')))
+        hosting.extend(values or [])
+        for resolver in resolvers[1:]:
+            alternative = collect(domain, qtype, resolver)
+            if (values is not None and alternative is not None and
+                    {ip_key(ip) for ip in values} != {ip_key(ip) for ip in alternative}):
+                findings.append('%s difiere vía %s: %s' %
+                                (qtype, resolver, ', '.join(alternative) or 'sin direcciones'))
+    if args.check_local_ip:
+        local = get_local_server_ips()
+        matched = sorted(ip for ip in hosting if ip_key(ip) in {ip_key(item) for item in local})
+        findings.append('Coincidencias locales: %s' % (', '.join(matched) or
+                        ('ninguna' if local and hosting else 'datos insuficientes')))
+    hints = sorted({cdn_hint(ip) for ip in hosting} - {None})
+    if hints:
+        findings.append('Coincidencia orientativa con rangos CDN: %s' % ', '.join(hints))
+    if hosting:
+        info = query_ip_info(hosting[0])
+        if info:
+            findings.append('Proveedor/ASN para %s: %s | %s | %s' %
+                            (hosting[0], info.get('isp', '-'), info.get('as', '-'),
+                             info.get('country', '-')))
+    append_log_evidence(args.log_files, findings, evidence, args.max_log_lines)
+    emit(report('06. DNS & Domain Investigator', '%s | %s UTC' %
+                (domain, dt.datetime.utcnow()), findings, evidence), args.output)
 
 
 if __name__ == '__main__':
     main()
-

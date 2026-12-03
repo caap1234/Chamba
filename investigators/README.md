@@ -13,13 +13,13 @@ Todos los scripts están desarrollados en Python estándar sin dependencias de t
 | **01** | [`01_abuse_mail_investigator.py`](#01-abuse-mail-investigator) | cPanel, DirectAdmin | Spam, Exim, Dovecot, scripts PHP (`cwd`), Webmail y `X-Forwarded-For`. |
 | **02** | [`02_web_access_investigator.py`](#02-web-access-investigator) | Apache, Nginx, cPanel, DirectAdmin | Peticiones a webshells, IPs atacantes, métodos POST, códigos HTTP. |
 | **03** | [`03_malware_file_investigator.py`](#03-malware-file-investigator) | Linux, cPanel, DirectAdmin | Archivos recientes, hashes MD5/SHA256, permisos 777, crontab y persistencia. |
-| **04** | [`04_account_access_investigator.py`](#04-account-access-investigator) | cPanel, WHM, DirectAdmin, SSH | Logins exitosos/fallidos, IPs de acceso, acciones en paneles administrativos. |
+| **04** | [`04_account_access_investigator.py`](#04-account-access-investigator) | cPanel, WHM, DirectAdmin, SSH | Correlación `login_log`, `session_log`, `access_log` y SSH (SSO, `possessed`, `path=form`, API, `root`/reseller, XFF). |
 | **05** | [`05_abuse_evidence_collector.py`](#05-abuse-evidence-collector) | Linux, Windows Server | Recolector forense técnico y expediente listo para IRIS con metadatos y hashes. |
 | **06** | [`06_dns_domain_investigator.py`](#06-dns-domain-investigator) | Multiplataforma | Resolución DNS, MX, SPF, DMARC, hosting local vs externo, detección de CDN. |
 | **07** | [`07_suspicious_activity_correlator.py`](#07-suspicious-activity-correlator) | cPanel, DirectAdmin, Linux | Timeline cronológico cruzando IP, Web, Exim, Archivos y SSH en una sola ventana. |
 | **08** | [`08_windows_server_investigator.py`](#08-windows-server-investigator) | Windows Server (y análisis offline en Linux) | Logs IIS W3C, Eventos Windows 4624/4625, RDP, Tareas programadas y SMTP. |
 | **09** | [`09_service_health_check.py`](#09-service-health-check) | cPanel, DirectAdmin, Linux, Windows | Procesos, miners, puertos, conexiones directas al puerto 25, inodos y salud. |
-| **10** | [`10_dns_subdomain_changes_investigator.py`](#10-dns-subdomain-changes-investigator) | cPanel, WHM, DirectAdmin | Cambios en zonas DNS, creación de registros A/CNAME/TXT/MX, subdominios, alias, exclusión IP propia y auditoría de `.lastlogin`. |
+| **10** | [`10_dns_subdomain_changes_investigator.py`](#10-dns-subdomain-changes-investigator) | cPanel, WHM, DirectAdmin | Cambios DNS confirmados vs consultas/redirecciones, orden cronológico, subdominios, XFF y `.lastlogin`. |
 
 ---
 
@@ -228,16 +228,13 @@ python3 10_dns_subdomain_changes_investigator.py --user cliente1 --check-lastlog
 
 ---
 
-## 📋 Evidencia para IRIS
+## 📋 Evidencia para IRIS SOC Abuse Sync
 
-Cada uno de los scripts contiene una sección final titulada:
+Cada investigador estructura su reporte para registro directo en la bitácora de **IRIS SOC Abuse Sync**, separando:
+- **Fuente o herramienta de investigación**
+- **Título / Resumen de consulta**
+- **Hallazgos principales**
+- **Detalles forenses y evidencia** (en notas independientes por fuente cuando corresponde)
 
-```
-================================================================================
-EVIDENCIA PARA IRIS (LÍNEAS CRUDAS / LOG SNIPPETS COMPLETOS)
-Copiar y pegar las siguientes secciones directamente en el caso de IRIS:
-================================================================================
-```
-
-Esta sección incluye de 5 a 15 líneas completas y sin truncar de los logs analizados (como `exim_mainlog`, domlogs de Apache, `access_log` de cPanel con `X-Forwarded-For`, o eventos de seguridad de Windows) con el formato exacto requerido por el equipo de respuesta a incidentes de Neubox.
+Las líneas de log crudas se presentan exactamente como aparecen en origen (sin numeraciones `[001]`, prefijos ni adornos), separadas de cualquier interpretación y con redacción automática de secretos, tokens, `cpsess` y `session_id`.
 

@@ -45,21 +45,38 @@ if [ $# -gt 0 ]; then
             SCRIPT="09_service_health_check.py"; shift ;;
         10|10_dns_subdomain_changes_investigator.py|subdomains)
             SCRIPT="10_dns_subdomain_changes_investigator.py"; shift ;;
+        -h|--help)
+            echo "Uso: run.sh [01-10|alias] [argumentos del módulo]"
+            echo "Aliases: mail, web, malware, access, evidence, dns, correlator, windows, health, subdomains"
+            exit 0
+            ;;
         --*)
             # Si inicia con argumento flag (--server, --email, etc.), asociar a 01_abuse_mail_investigator
             SCRIPT="01_abuse_mail_investigator.py"
             ;;
         *)
-            SCRIPT="$1"; shift ;;
+            echo "[!] Módulo desconocido: '$1'. Usa --help para ver opciones." >&2
+            exit 2
+            ;;
     esac
 fi
 
+TMP_SCRIPT=$(mktemp /tmp/investigator_XXXXXX.py)
+trap 'rm -f "$TMP_SCRIPT"' EXIT
+
 if command -v wget >/dev/null 2>&1; then
-    $PY_BIN <(wget -qO- "$BASE_URL/$SCRIPT") "$@"
+    wget -qO "$TMP_SCRIPT" "$BASE_URL/$SCRIPT" || { echo "[!] Error descargando $SCRIPT con wget." >&2; exit 1; }
 elif command -v curl >/dev/null 2>&1; then
-    $PY_BIN <(curl -sL "$BASE_URL/$SCRIPT") "$@"
+    curl -fsSL "$BASE_URL/$SCRIPT" -o "$TMP_SCRIPT" || { echo "[!] Error descargando $SCRIPT con curl." >&2; exit 1; }
 else
     echo "[!] Error: Se requiere wget o curl para descargar el script." >&2
     exit 1
 fi
+
+if [ ! -s "$TMP_SCRIPT" ]; then
+    echo "[!] Error: el script descargado ($SCRIPT) está vacío." >&2
+    exit 1
+fi
+
+"$PY_BIN" "$TMP_SCRIPT" "$@"
 

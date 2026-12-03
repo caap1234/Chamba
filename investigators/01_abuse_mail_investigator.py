@@ -17,48 +17,8 @@ con X-Forwarded-For en logs de cPanel/DirectAdmin.
 Incluye sección de evidencia con líneas completas listas para Iris.
 """
 
-try:
-    import argparse
-    HAVE_ARGPARSE = True
-except ImportError:
-    import optparse
-    HAVE_ARGPARSE = False
-
+import argparse
 import collections
-
-try:
-    from collections import Counter
-except ImportError:
-    class Counter(dict):
-        def __init__(self, iterable=None, **kwds):
-            super(Counter, self).__init__()
-            self.update(iterable, **kwds)
-
-        def __missing__(self, key):
-            return 0
-
-        def most_common(self, n=None):
-            items = sorted(self.items(), key=lambda x: x[1], reverse=True)
-            if n is not None:
-                return items[:n]
-            return items
-
-        def update(self, iterable=None, **kwds):
-            if iterable is not None:
-                if hasattr(iterable, 'iteritems'):
-                    for k, v in iterable.iteritems():
-                        self[k] = self.get(k, 0) + v
-                elif hasattr(iterable, 'items'):
-                    for k, v in iterable.items():
-                        self[k] = self.get(k, 0) + v
-                else:
-                    for elem in iterable:
-                        self[elem] = self.get(elem, 0) + 1
-            if kwds:
-                self.update(kwds)
-
-if not hasattr(collections, 'Counter'):
-    collections.Counter = Counter
 import datetime as dt
 import glob
 import gzip
@@ -66,70 +26,276 @@ import io
 import os
 import re
 import sys
-import time
 from email.header import decode_header, make_header
 
-try:
-    unicode
-except NameError:
-    unicode = str
+import bz2
+import socket
+import subprocess
+import time
+import zlib
 
+# Estas utilidades se mantienen en cada script para permitir su ejecución independiente.
 try:
     input = raw_input
+    text_type = unicode
 except NameError:
-    pass
+    text_type = str
+
+try:
+    import lzma
+except ImportError:
+    lzma = None
+
+LOG_READ_ERRORS = (IOError, OSError, EOFError, ValueError, zlib.error)
+ROTATION = re.compile(r'(?:\.\d+|[-.]\d{8}|-\d{4}-\d\d-\d\d)?(?:\.gz|\.bz2|\.xz)?\Z')
+XFF = re.compile(r'(?i)(?:^|\s)"?X-Forwarded-For\s*[:=]\s*"?([^"]*)')
+
+
+def as_text(value):
+    return value.decode('utf-8', 'replace') if isinstance(value, bytes) else value
+
+
+SENSITIVE_FILENAME = re.compile(
+    r'(?i)(?:^\.env(?:\.|$)|secret|credential|password|(?:^|[._-])(?:api[-_]?key|private[-_]?key)'
+    r'(?:[._-]|$)|\.(?:pem|key|p12|pfx)$|^wp-config\.php$|^id_(?:rsa|dsa|ecdsa|ed25519)$)'
+)
+
+
+def sensitive_file(path, real):
+    return any(SENSITIVE_FILENAME.search(os.path.basename(name)) for name in (path, real))
+
+
+def unique_files(paths):
+    seen = set()
+    for path in sorted(paths):
+        real = os.path.realpath(path)
+        if real not in seen and os.path.isfile(path) and not sensitive_file(path, real):
+            seen.add(real)
+            yield path
+
+
+def rotated_files(stems):
+    paths = []
+    for stem in stems:
+        paths.extend(path for path in glob.glob(glob_escape(stem) + '*')
+                     if ROTATION.match(path[len(stem):]))
+    return list(unique_files(paths))
+
+
+def glob_escape(path):
+    return re.sub(r'([*?\[])', r'[\1]', path)
+
+
+def log_lines(path):
+    # Python 2.7 no incluye lzma. El descompresor del sistema se invoca sin shell.
+    suffix = os.path.splitext(path)[1]
+    if suffix not in ('.gz', '.bz2', '.xz'):
+        suffix = os.path.splitext(os.path.realpath(path))[1]
+    process = None
+    if suffix == '.xz' and lzma is None:
+        process = subprocess.Popen(['xz', '-dc', '--', path], stdout=subprocess.PIPE)
+        stream = process.stdout
+    else:
+        opener = {'.gz': gzip.open, '.bz2': bz2.BZ2File,
+                  '.xz': lzma.open if lzma else None}.get(suffix, open)
+        stream = opener(path, 'rb')
+    try:
+        for raw in stream:
+            line = as_text(raw)
+            if line.endswith('\n'):
+                line = line[:-1]
+                if line.endswith('\r'):
+                    line = line[:-1]
+            yield line
+    finally:
+        stream.close()
+        if process is not None:
+            if process.wait():
+                raise IOError('xz no pudo descomprimir el archivo')
+
+
+def normalize_ip(value):
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            address = value.encode('ascii') if sys.version_info[0] == 2 else value
+            packed = socket.inet_pton(family, address)
+            if family == socket.AF_INET6 and packed.startswith(b'\x00' * 10 + b'\xff\xff'):
+                return socket.inet_ntop(socket.AF_INET, packed[12:])
+            return socket.inet_ntop(family, packed)
+        except (ValueError, TypeError, OSError, socket.error):
+            pass
+    return None
+
+
+def trusted_peer(ip, trusted_proxies):
+    if ip in trusted_proxies or ip == '::1':
+        return True
+    if ':' in ip:
+        return ip.startswith(('fc', 'fd'))
+    first, second = [int(part) for part in ip.split('.')[:2]]
+    return first in (10, 127) or (first == 172 and 16 <= second <= 31) or (first == 192 and second == 168)
+
+
+def add_trusted_proxy_option(parser):
+    parser.add_argument('--trusted-proxy', action='append', default=[], metavar='IP',
+                        help='IP de proxy confiable. Opción repetible.')
+
+
+def get_trusted_proxies(parser, args):
+    proxies = set(normalize_ip(ip) for ip in args.trusted_proxy)
+    if None in proxies:
+        parser.error('--trusted-proxy requiere una dirección IPv4 o IPv6 válida')
+    return proxies
+
+
+def connection_info(peer, forwarded, trusted_proxies):
+    connection_ip = normalize_ip(peer)
+    match = XFF.search(forwarded)
+    if match:
+        values = match.group(1).strip().split(',')
+    else:
+        # Algunos formatos Combined añaden el valor de XFF directamente.
+        tail = forwarded.strip('"').strip()
+        first = tail.split(',', 1)[0].strip()
+        values = tail.split(',') if normalize_ip(first) else []
+    chain = [normalize_ip(value.strip()) for value in values]
+    if not connection_ip:
+        return None, (), None
+    if not chain or not all(chain):
+        return connection_ip, (), connection_ip if not values else None
+    if not trusted_peer(connection_ip, trusted_proxies):
+        return connection_ip, (), None
+    # Recorre desde la conexión; los valores a la izquierda del primer salto
+    # no confiable pudieron haber sido suministrados por ese mismo salto.
+    index = len(chain) - 1
+    while index > 0 and trusted_peer(chain[index], trusted_proxies):
+        index -= 1
+    return connection_ip, tuple(chain[index + 1:] + [connection_ip]), chain[index]
+
+
+SECRET_ASSIGNMENT = re.compile(
+    r"""(?ix)(?P<key>(?<![\w-])["']?(?:[\w-]*(?:password|passwd|secret|token|api[-_]?key)|pass|pwd|"""
+    r"""session[-_]?id|session|cpsess|authorization|cookie|set-cookie)["']?\s*(?:=|:)\s*)"""
+    r"""(?P<value>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|<[^>]*>|(?:Bearer|Basic)\s+[^\s,;"']+|[^\s&,;"'<>]+)"""
+)
+
+
+def redact(value):
+    value = re.sub(r'(?i)\bcpsess[0-9]+\b', 'cpsess[REDACTADO]', as_text(value))
+    value = re.sub(r'(?i)(\b(?:set-cookie|cookie)\s*:\s*)[^"\r\n]+', r'\1[REDACTADO]', value)
+    value = re.sub(r'(?i)(://[^\s/@:]+:)[^\s/@]+(@)', r'\1[REDACTADO]\2', value)
+
+    def mask(match):
+        secret = match.group('value')
+        delimiters = secret[0] + secret[-1] if secret[0] in ('"', "'", '<') else ''
+        return (match.group('key') + delimiters[:1] + '[REDACTADO]' + delimiters[1:])
+    value = SECRET_ASSIGNMENT.sub(mask, value)
+    return re.sub(r"""(?i)(--(?:password|passwd|token|secret|api-key)\s+)(?:"[^"]*"|'[^']*'|[^\s;]+)""",
+                  r'\1[REDACTADO]', value)
+
+
+def write_report(lines, output):
+    report = u'\n'.join(redact(line) for line in lines) + u'\n'
+    if output:
+        try:
+            with io.open(output, 'w', encoding='utf-8', newline='') as stream:
+                stream.write(report)
+            return
+        except (IOError, OSError) as exc:
+            read_warning(output, exc)
+    if hasattr(sys.stdout, 'buffer'):
+        sys.stdout.flush()
+        sys.stdout.buffer.write(report.encode('utf-8'))
+    elif sys.version_info[0] == 2:
+        sys.stdout.write(report.encode('utf-8'))
+    else:
+        sys.stdout.write(report)
+
+
+def read_warning(path, exc):
+    message = redact(u'No se pudo leer %s: %s\n' % (as_text(path), as_text(str(exc))))
+    sys.stderr.write(message.encode('utf-8') if sys.version_info[0] == 2 else message)
+
+
+CLF_QUOTED = r'"((?:\\.|[^"\\])*)"'
+LOG_PATTERN = re.compile(
+    r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+' + CLF_QUOTED
+    + r'\s+(\d{3})\s+(?:\d+|-)(?:\s+' + CLF_QUOTED + r'\s+' + CLF_QUOTED + r')?(.*)$'
+)
+CLF_DATE = re.compile(r'^(\d{1,2})/([A-Za-z]{3}|\d{2})/(\d{4}):(\d\d:\d\d:\d\d) ([+-])(\d\d):?(\d\d)$')
+MONTHS = dict((month, index) for index, month in enumerate(
+    'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(), 1))
+
+
+def parse_clf_date(value):
+    match = CLF_DATE.match(value)
+    if not match:
+        return None
+    day, month, year, clock, sign, hours, minutes = match.groups()
+    month_number = int(month) if month.isdigit() else MONTHS.get(month.title())
+    if not month_number or int(hours) > 23 or int(minutes) > 59:
+        return None
+    try:
+        wall_time = dt.datetime.strptime('%s-%02d-%s %s' % (year, month_number, day, clock),
+                                        '%Y-%m-%d %H:%M:%S')
+        offset = dt.timedelta(hours=int(hours), minutes=int(minutes))
+        return wall_time - offset if sign == '+' else wall_time + offset
+    except (ValueError, OverflowError):
+        return None
+
+
+def parse_access(line, proxies):
+    match = LOG_PATTERN.match(line)
+    if not match:
+        return None
+    peer, user, date, request, status, referer, agent, suffix = match.groups()
+    timestamp = parse_clf_date(date)
+    if timestamp is None:
+        return None
+    parts = request.split()
+    if len(parts) not in (2, 3) or (len(parts) == 3 and not re.match(r'^HTTP/\d+(?:\.\d+)?$', parts[2])):
+        return None
+    method, uri = parts[:2]
+    connection = connection_info(peer, suffix.strip(), proxies)
+    if not connection[0]:
+        return None
+    return timestamp, user, method, uri, status, agent, connection
+
+
+def request_path(uri):
+    if uri.startswith(('http://', 'https://')):
+        # Evita que una autoridad malformada aborte el análisis del archivo.
+        uri = re.sub(r'^https?://[^/?#]*', '', uri)
+    return uri.split('?', 1)[0].split('#', 1)[0]
+
+
+def local_to_utc(value):
+    return dt.datetime.utcfromtimestamp(time.mktime(value.timetuple()))
+
+
+def connection_label(connection):
+    peer, proxies, origin = connection
+    return 'connection_ip=%s proxy_ips=%s origin_ip=%s' % (
+        peer, ','.join(proxies) or '-', origin or 'no verificable')
+
 
 # Expresiones regulares de Exim y logs del sistema
 EXIM_LINE = re.compile(
-    r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+(?:\[\d+\]\s+)?(\S+)\s+(<=|=>|->|\*\*|==|Completed)\s*(.*)$'
+    r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+(?:\[(\d+)\]\s+)?'
+    r'(\S+)\s+(<=|=>|->|\*\*|==|Completed)\s*(.*)$'
 )
 EXIM_CWD = re.compile(
-    r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+(?:\[\d+\]\s+)?(?:\S+\s+)?cwd=(\S+)\s+\d+\s+args:\s*(.*)$'
+    r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+(?:\[(\d+)\]\s+)?'
+    r'(?:(\S+)\s+)?cwd=(\S+)\s+\d+\s+args:\s*(.*)$'
 )
 SYSLOG_LINE = re.compile(r'^(\w{3})\s+(\d{1,2})\s+(\d\d:\d\d:\d\d)\s+')
-ISOLOG_LINE = re.compile(r'^(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\s+')
+ISOLOG_LINE = re.compile(r'^(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)(?:[.,]\d+)?(Z|[+-]\d\d:?\d\d)?\s+')
 IP_BRACKETS = re.compile(r'\[([0-9a-fA-F:.]+)\]')
-IP_SIMPLE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
-X_FORWARDED_FOR = re.compile(r'X-Forwarded-For:\s*([0-9a-fA-F:.]+)', re.IGNORECASE)
 
 AUTH_PROTOCOLS = set(['esmtpa', 'esmtpsa', 'smtpa', 'smtpsa', 'utf8esmtpa', 'utf8esmtpsa'])
 LOCAL_PROTOCOLS = set(['local', 'local-bsmtp', 'local-esmtp'])
 FILTER_USERS = set(['mail', 'exim', 'mailnull', 'debian-exim', 'dovecot'])
 IGNORE_CWD = set(['/var/spool/exim', '/etc/csf', '/var/spool/cron', '/usr/local/cpanel/whostmgr/docroot'])
-MONTHS = {
-    'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
-    'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12
-}
-
-
-def to_timestamp(d):
-    """Convierte datetime a timestamp Unix (compatible con Python 2.6, 2.7 y 3)."""
-    if d is None:
-        return None
-    if hasattr(d, 'timestamp'):
-        return d.timestamp()
-    return time.mktime(d.timetuple()) + d.microsecond / 1e6
-
-
-def timedelta_total_seconds(td):
-    """Calcula los segundos totales de un timedelta (compatible con Python 2.6, 2.7 y 3)."""
-    if hasattr(td, 'total_seconds'):
-        return td.total_seconds()
-    return (td.microseconds + (td.seconds + td.days * 24 * 3600) * 10**6) / 10**6
-
-
-def open_log_file(path):
-    """Abre un archivo de log soportando compresión gzip y compatibilidad Python 2 y 3."""
-    if path.endswith('.gz'):
-        if sys.version_info[0] < 3:
-            return gzip.open(path, 'rb')
-        return io.TextIOWrapper(gzip.open(path, 'rb'), encoding='utf-8', errors='replace')
-    else:
-        if sys.version_info[0] < 3:
-            return open(path, 'r')
-        return io.open(path, 'r', encoding='utf-8', errors='replace')
-
-
 def detect_server_type():
     """Detecta automáticamente si el servidor es cPanel o DirectAdmin."""
     if os.path.isdir('/usr/local/cpanel'):
@@ -165,13 +331,12 @@ def prompt_server_type():
 
 def field(key, line):
     """Extrae el valor de un campo clave (T=, P=, A=, U=) en la línea de Exim."""
-    m = re.search(r'(?<!\S)' + re.escape(key) + r'=("(?:\\.|[^"\\])*"|<[^>]*>|\S+)', line)
-    if not m:
-        return ''
-    val = m.group(1)
-    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        return val[1:-1].replace(r'\"', '"').replace(r'\\', '\\')
-    return val
+    tokens = re.finditer(r'([^\s=]+)=(?:"((?:\\.|[^"\\])*)"|(<[^>]*>|\S+))|\S+', line)
+    for token in tokens:
+        if token.group(1) == key:
+            quoted, plain = token.group(2, 3)
+            return plain if quoted is None else quoted.replace(r'\"', '"').replace(r'\\', '\\')
+    return ''
 
 
 def clean_address(addr):
@@ -198,70 +363,37 @@ def clean_subject(value):
     if not value:
         return '(asunto no registrado)'
     try:
-        if sys.version_info[0] < 3:
-            h = make_header(decode_header(value))
-            decoded = unicode(h).encode('utf-8', 'replace')
-        else:
-            decoded = str(make_header(decode_header(value)))
-    except (ValueError, UnicodeError, LookupError, Exception):
+        encoded = value.encode('utf-8') if sys.version_info[0] == 2 else value
+        decoded = text_type(make_header(decode_header(encoded)))
+    except (ValueError, UnicodeError, LookupError):
         decoded = value
     return re.sub(r'\s+', ' ', decoded).strip()[:160]
 
 
 def is_outbound_arrival(sender, protocol, auth, user_field, ip):
     """Determina si un correo recibido por Exim corresponde a un envío local/saliente."""
-    if sender == '<>':
+    if not clean_address(sender):
         return False
-    if protocol == 'spam-scanned':
+    if protocol in ('spam-scanned', 'scanned-ok'):
         return False
     if auth or protocol in AUTH_PROTOCOLS:
         return True
     if protocol in LOCAL_PROTOCOLS:
         return True
-    if user_field and user_field.lower() not in FILTER_USERS:
-        return True
-    if ip in ('127.0.0.1', '::1'):
+    if not ip and user_field and user_field.lower() not in FILTER_USERS:
         return True
     return False
 
 
-def get_log_files(stems, since=None):
-    """Localiza los archivos de log actuales y rotados (incluidos .gz)."""
-    cutoff = to_timestamp(since - dt.timedelta(hours=4)) if since else None
-    result = set()
-    for stem in stems:
-        for name in glob.glob(stem + '*'):
-            if os.path.isfile(name) and (
-                name == stem
-                or re.search(r'^' + re.escape(stem) + r'(?:\.\d+|[-.]\d{8}|-\d{4}-\d\d-\d\d)(?:\.gz)?\Z', name)
-            ):
-                if cutoff is not None:
-                    try:
-                        if os.path.getmtime(name) < cutoff:
-                            continue
-                    except OSError:
-                        pass
-                result.add(name)
-    return sorted(result, key=lambda p: (os.path.getmtime(p) if os.path.exists(p) else 0, p))
-
-
 def read_lines(paths, counter_dict):
-    """Generador que lee líneas de múltiples archivos (texto plano o gzip)."""
     for path in paths:
-        fh = None
         try:
-            fh = open_log_file(path)
             counter_dict['files_read'] += 1
-            for line in fh:
-                yield line.rstrip('\r\n')
-        except (OSError, IOError, EOFError) as exc:
-            print('AVISO: No se pudo leer %s: %s' % (path, exc), file=sys.stderr)
-        finally:
-            if fh is not None:
-                try:
-                    fh.close()
-                except Exception:
-                    pass
+            for line in log_lines(path):
+                yield line
+        except LOG_READ_ERRORS as exc:
+            counter_dict['read_errors'] += 1
+            read_warning(path, exc)
 
 
 def parse_syslog_time(line, now):
@@ -269,7 +401,18 @@ def parse_syslog_time(line, now):
     m = ISOLOG_LINE.match(line)
     if m:
         try:
-            return dt.datetime.strptime(m.group(1).replace('T', ' '), '%Y-%m-%d %H:%M:%S')
+            value = dt.datetime.strptime(m.group(1).replace('T', ' '), '%Y-%m-%d %H:%M:%S')
+            offset = m.group(2)
+            if not offset:
+                return local_to_utc(value)
+            if offset == 'Z':
+                return value
+            offset = offset.replace(':', '')
+            hours, minutes = int(offset[1:3]), int(offset[3:])
+            if hours > 23 or minutes > 59:
+                return None
+            delta = dt.timedelta(hours=hours, minutes=minutes)
+            return value - delta if offset[0] == '+' else value + delta
         except ValueError:
             return None
     m = SYSLOG_LINE.match(line)
@@ -285,117 +428,47 @@ def parse_syslog_time(line, now):
             candidate = candidate.replace(year=candidate.year - 1)
         except ValueError:
             return None
-    return candidate
+    return local_to_utc(candidate)
 
 
-def parse_cpanel_access_time(time_str):
-    """Convierte timestamp de cPanel access_log ej [11/02/2026:16:04:03 -0000] a datetime."""
-    # [11/Feb/2026:16:04:03 -0000] o [11/02/2026:16:04:03 -0000]
-    m = re.search(r'\[(\d{1,2})/(\w{2,3})/(\d{4}):(\d\d:\d\d:\d\d)', time_str)
-    if not m:
-        return None
-    day, month_str, year, clock = m.groups()
-    if month_str.isdigit():
-        month = int(month_str)
-    else:
-        month = MONTHS.get(month_str.capitalize(), None)
-        if not month:
-            return None
-    try:
-        return dt.datetime.strptime('%04d-%02d-%02d %s' % (int(year), month, int(day), clock), '%Y-%m-%d %H:%M:%S')
-    except ValueError:
-        return None
+def matches_account(value, email, domain):
+    if email and value != email:
+        return False
+    if domain and value.rpartition('@')[2] != domain:
+        return False
+    return True
 
 
-def search_webmail_forwarder(access_logs, target_user, target_emails, send_times, window_seconds=120):
-    """
-    Busca en los logs de acceso web (cPanel / DirectAdmin) la línea correspondiente
-    a peticiones hechas desde 127.0.0.1 en torno a la hora de envío, y extrae X-Forwarded-For.
-    Devuelve diccionario: {ip_real: count} y lista de líneas de evidencia completas.
-    """
-    matched_forwarders = collections.Counter()
-    raw_evidence = []
-    seen_lines = set()
-
-    for path in access_logs:
-        fh = None
-        try:
-            fh = open_log_file(path)
-            for line in fh:
-                line = line.rstrip('\r\n')
-                # Nos interesan accesos con X-Forwarded-For
-                if 'X-Forwarded-For:' not in line and 'X-Forwarded-For' not in line:
-                    continue
-
-                # Verificamos si coincide usuario o cuenta
-                line_matches_target = False
-                if target_user and target_user.lower() in line.lower():
-                    line_matches_target = True
-                if not line_matches_target and target_emails:
-                    for em in target_emails:
-                        if em.lower() in line.lower():
-                            line_matches_target = True
-                            break
-                if not line_matches_target and not target_user and not target_emails:
-                    # Modo general: considerar accesos relevantes
-                    line_matches_target = True
-
-                if not line_matches_target:
-                    continue
-
-                # Extraer timestamp de la línea
-                time_stamp = parse_cpanel_access_time(line)
-                if time_stamp and send_times:
-                    # Verificar si cae dentro de la ventana de alguno de los envíos
-                    is_near_send = False
-                    for st in send_times:
-                        if abs(timedelta_total_seconds(time_stamp - st)) <= window_seconds:
-                            is_near_send = True
-                            break
-                    if not is_near_send and len(send_times) > 0:
-                        continue
-
-                # Extraer IP de X-Forwarded-For
-                m_fwd = X_FORWARDED_FOR.search(line)
-                if m_fwd:
-                    real_ip = m_fwd.group(1)
-                    matched_forwarders[real_ip] += 1
-                    if line not in seen_lines and len(raw_evidence) < 15:
-                        seen_lines.add(line)
-                        raw_evidence.append(line)
-        except (OSError, IOError, EOFError):
+def search_webmail_forwarder(access_logs, local_sends, proxies, stats):
+    matched = collections.Counter()
+    evidence = []
+    for line in read_lines(access_logs, stats):
+        event = parse_access(line, proxies)
+        if event is None:
             continue
-        finally:
-            if fh is not None:
-                try:
-                    fh.close()
-                except Exception:
-                    pass
-
-    return matched_forwarders, raw_evidence
+        stamp, user, method, uri, status, _, connection = event
+        identity = clean_address(user)
+        if method != 'POST' or not status.startswith(('2', '3')):
+            continue
+        endpoint = request_path(uri).lower()
+        if not re.search(r'/(?:webmail|roundcube|3rdparty)(?:/|$)|/webmail[^/]*\.php$', endpoint):
+            continue
+        if any(abs((stamp - sent).total_seconds()) <= 180 for sent in local_sends.get(identity, ())):
+            matched[connection_label(connection)] += 1
+            if len(evidence) < 15:
+                evidence.append(line)
+    return matched, evidence
 
 
 def build_report_section(out, title, counter, top=20, unit=''):
-    out.append('\n' + title)
-    out.append('-' * len(title))
+    out.extend(['', title])
+    out.extend(u'{0:>8} {1} {2}'.format(count, unit, item)
+               for item, count in counter.most_common(top))
     if not counter:
         out.append('Sin registros.')
-        return
-    for item, count in counter.most_common(top):
-        if sys.version_info[0] < 3:
-            if isinstance(item, unicode):
-                item = item.encode('utf-8', 'replace')
-            if isinstance(unit, unicode):
-                unit = unit.encode('utf-8', 'replace')
-        out.append('{0:>8} {1} {2}'.format(count, unit, item))
 
 
 def main():
-    if (getattr(sys.stdout, 'encoding', None) or '').lower() != 'utf-8' and hasattr(sys.stdout, 'buffer'):
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-    if (getattr(sys.stderr, 'encoding', None) or '').lower() != 'utf-8' and hasattr(sys.stderr, 'buffer'):
-        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-
     epilog = (
         "Ejemplos de ejecución directa en terminal (One-liner):\n"
         "  python <(wget -qO- https://raw.githubusercontent.com/caap1234/Chamba/main/investigators/01_abuse_mail_investigator.py)\n"
@@ -404,46 +477,23 @@ def main():
         "  python <(curl -sL https://raw.githubusercontent.com/caap1234/Chamba/main/investigators/01_abuse_mail_investigator.py) --server directadmin\n"
     )
     desc = '01. Abuse Mail Investigator — Auditoría Forense de Exim, Dovecot y Webmail (cPanel & DirectAdmin)'
-    if HAVE_ARGPARSE:
-        parser = argparse.ArgumentParser(
-            description=desc,
-            epilog=epilog,
-            formatter_class=argparse.RawDescriptionHelpFormatter,
-        )
-        parser.add_argument('--server', choices=['cpanel', 'directadmin', 'auto'], default='auto',
-                            help='Tipo de servidor (cpanel o directadmin). Auto por defecto.')
-        parser.add_argument('--email', help='Filtrar específicamente por cuenta de correo (ej. info@empresa.com)')
-        parser.add_argument('--domain', help='Filtrar por dominio completo (ej. empresa.com)')
-        parser.add_argument('--days', type=int, default=3, help='Días hacia atrás a investigar (por defecto 3)')
-        parser.add_argument('--top', type=int, default=20, help='Límite de elementos por sección (por defecto 20)')
-        parser.add_argument('--output', help='Ruta para guardar el reporte en un archivo')
-        parser.add_argument('--exim-log', help='Ruta personalizada de log de Exim')
-        parser.add_argument('--mail-log', help='Ruta personalizada de log de Dovecot/Mail')
-        parser.add_argument('--cpanel-access-log', help='Ruta personalizada de access_log de cPanel')
-        parser.add_argument('--interactive', action='store_true', help='Iniciar en modo interactivo')
-    else:
-        def to_unicode(s):
-            if isinstance(s, unicode):
-                return s
-            try:
-                return s.decode('utf-8')
-            except Exception:
-                return s.decode('latin1', 'replace')
-
-        parser = optparse.OptionParser(
-            usage=to_unicode("Uso: %prog [opciones]\n\n") + to_unicode(desc) + to_unicode("\n\n") + to_unicode(epilog)
-        )
-        parser.add_option('--server', choices=['cpanel', 'directadmin', 'auto'], default='auto',
-                          help=to_unicode('Tipo de servidor (cpanel o directadmin). Auto por defecto.'))
-        parser.add_option('--email', help=to_unicode('Filtrar específicamente por cuenta de correo (ej. info@empresa.com)'))
-        parser.add_option('--domain', help=to_unicode('Filtrar por dominio completo (ej. empresa.com)'))
-        parser.add_option('--days', type='int', default=3, help=to_unicode('Días hacia atrás a investigar (por defecto 3)'))
-        parser.add_option('--top', type='int', default=20, help=to_unicode('Límite de elementos por sección (por defecto 20)'))
-        parser.add_option('--output', help=to_unicode('Ruta para guardar el reporte en un archivo'))
-        parser.add_option('--exim-log', dest='exim_log', help=to_unicode('Ruta personalizada de log de Exim'))
-        parser.add_option('--mail-log', dest='mail_log', help=to_unicode('Ruta personalizada de log de Dovecot/Mail'))
-        parser.add_option('--cpanel-access-log', dest='cpanel_access_log', help=to_unicode('Ruta personalizada de access_log de cPanel'))
-        parser.add_option('--interactive', action='store_true', default=False, help=to_unicode('Iniciar en modo interactivo'))
+    parser = argparse.ArgumentParser(
+        description=desc,
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument('--server', choices=['cpanel', 'directadmin', 'auto'], default='auto',
+                        help='Tipo de servidor (cpanel o directadmin). Auto por defecto.')
+    parser.add_argument('--email', help='Filtrar específicamente por cuenta de correo (ej. info@empresa.com)')
+    parser.add_argument('--domain', help='Filtrar por dominio completo (ej. empresa.com)')
+    parser.add_argument('--days', type=int, default=3, help='Días hacia atrás a investigar (por defecto 3)')
+    parser.add_argument('--top', type=int, default=20, help='Límite de elementos por sección (por defecto 20)')
+    parser.add_argument('--output', help='Ruta para guardar el reporte en un archivo')
+    parser.add_argument('--exim-log', help='Ruta personalizada de log de Exim')
+    parser.add_argument('--mail-log', help='Ruta personalizada de log de Dovecot/Mail')
+    parser.add_argument('--cpanel-access-log', help='Ruta personalizada de access_log de cPanel')
+    parser.add_argument('--interactive', action='store_true', help='Iniciar en modo interactivo')
+    add_trusted_proxy_option(parser)
 
     # Si se ejecuta sin parámetros en una terminal interactiva, guiar al analista
     if len(sys.argv) == 1 and sys.stdin.isatty():
@@ -461,10 +511,8 @@ def main():
         elif opt == '1' or opt == '':
             sys.argv.append('--interactive')
 
-    if HAVE_ARGPARSE:
-        args = parser.parse_args()
-    else:
-        args, _ = parser.parse_args()
+    args = parser.parse_args()
+    proxies = get_trusted_proxies(parser, args)
 
     # Selección de servidor
     server = args.server
@@ -498,23 +546,19 @@ def main():
     # Configuración de rutas según servidor
     if server == 'cpanel':
         exim_stem = args.exim_log or '/var/log/exim_mainlog'
-        mail_stems = [args.mail_log or '/var/log/maillog', '/var/log/secure']
+        mail_stems = ['/var/log/maillog', '/var/log/secure']
         cpanel_access_stems = [
-            args.cpanel_access_log or '/usr/local/cpanel/logs/access_log',
-            '/var/cpanel/roundcube/log/sendmail.log',
-            '/var/cpanel/roundcube/log/errors.log'
+            '/usr/local/cpanel/logs/access_log'
         ]
     else:  # directadmin
         exim_stem = args.exim_log or '/var/log/exim/mainlog'
-        mail_stems = [args.mail_log or '/var/log/maillog', '/var/log/dovecot.log', '/var/log/messages']
+        mail_stems = ['/var/log/maillog', '/var/log/dovecot.log', '/var/log/messages']
         cpanel_access_stems = [
-            '/var/log/directadmin/system.log',
-            '/var/log/roundcube/sendmail.log',
-            '/var/log/roundcube/errors.log'
+            '/var/log/directadmin/access.log', '/var/log/directadmin/access_log'
         ]
 
-    target_email = clean_address(args.email) if args.email else None
-    target_domain = args.domain.lower().strip() if args.domain else None
+    target_email = clean_address(as_text(args.email)) if args.email else None
+    target_domain = as_text(args.domain).lower().strip() if args.domain else None
 
     # Si se especificó email pero no domain, deducir domain
     if target_email and '@' in target_email and not target_domain:
@@ -523,9 +567,9 @@ def main():
     now = dt.datetime.now()
     since = now - dt.timedelta(days=args.days)
 
-    exim_files = get_log_files([exim_stem], since=since)
-    mail_files = get_log_files(mail_stems, since=since)
-    access_files = get_log_files(cpanel_access_stems, since=since)
+    exim_files = rotated_files([exim_stem])
+    mail_files = rotated_files([args.mail_log] if args.mail_log else mail_stems)
+    access_files = rotated_files([args.cpanel_access_log] if args.cpanel_access_log else cpanel_access_stems)
 
     if not exim_files:
         print("[!] ERROR: No se encontraron archivos de log de Exim en la ruta '%s'." % exim_stem, file=sys.stderr)
@@ -533,358 +577,195 @@ def main():
         sys.exit(1)
 
     counters = collections.Counter()
-    arrivals = {}  # msgid -> dict
-    failures = []  # list of dicts
-    deferred = []
-    deliveries = collections.Counter()
-    send_times = []
-
-    # Métricas y agrupaciones
-    senders = collections.Counter()
-    subjects = collections.Counter()
-    subject_details = collections.defaultdict(list)
-    ips = collections.Counter()
-    auth_users = collections.Counter()
-    cwd_dirs = collections.Counter()
-    php_scripts = collections.Counter()
-    recipients = collections.Counter()
-    fail_reasons = collections.Counter()
+    source_stats = collections.defaultdict(collections.Counter)
+    arrivals = {}
+    deliveries = []
+    cwd_events = []
+    arrivals_by_pid = collections.defaultdict(list)
+    local_sends = collections.defaultdict(list)
+    smtp_sessions = collections.defaultdict(list)
+    senders, auth_users, ips, subjects, recipients, cwd_dirs = [collections.Counter() for _ in range(6)]
+    evidence = collections.defaultdict(list)
+    failure_reasons = collections.Counter()
     defer_reasons = collections.Counter()
 
-    # Evidencia cruda para Iris
-    raw_evidence_exim_arrivals = []
-    raw_evidence_exim_deliveries = []
-    raw_evidence_exim_failures = []
-    raw_evidence_cwd = []
-    raw_evidence_dovecot = []
+    def record(source, line):
+        source = as_text(source)
+        if len(evidence[source]) < 10:
+            evidence[source].append(line)
 
-    has_localhost_sender = False
-
-    # 1. Procesar Exim Mainlog
-    for line in read_lines(exim_files, counters):
-        # Captura de cwd= (ejecución de scripts php/cgi)
-        m_cwd = EXIM_CWD.match(line)
-        if m_cwd:
-            stamp, cwd, cmd_args = m_cwd.groups()
-            try:
-                t_cwd = dt.datetime.strptime(stamp, '%Y-%m-%d %H:%M:%S')
-            except ValueError:
-                continue
-            if since <= t_cwd <= now:
-                # Filtrar si hay objetivo específico
-                match_target = True
-                if target_domain and target_domain not in cwd and target_domain not in cmd_args:
-                    match_target = False
-                if match_target and cwd not in IGNORE_CWD and not re.search(r'(?<!\S)-(?:Mc|q\S*)\b', cmd_args):
-                    cwd_dirs[cwd] += 1
-                    counters['cwd_events'] += 1
-                    if len(raw_evidence_cwd) < 10:
-                        raw_evidence_cwd.append(line)
+    for line in read_lines(exim_files, source_stats['Exim']):
+        cwd_match = EXIM_CWD.match(line)
+        event = cwd_match or EXIM_LINE.match(line)
+        if not event:
             continue
-
-        m = EXIM_LINE.match(line)
-        if not m:
-            continue
-
-        stamp, msgid, flag, rest = m.groups()
         try:
-            timestamp = dt.datetime.strptime(stamp, '%Y-%m-%d %H:%M:%S')
+            timestamp = dt.datetime.strptime(event.group(1), '%Y-%m-%d %H:%M:%S')
         except ValueError:
             continue
-
-        if not (since <= timestamp <= now):
+        if not since <= timestamp <= now:
             continue
-
-        if flag == '<=':
-            # Llegada de mensaje
-            sender = clean_address(rest.split(' ', 1)[0])
-            protocol = field('P', rest).lower()
-            auth = field('A', rest)
-            user_field = field('U', rest)
-            subj = clean_subject(field('T', rest))
-
-            h_field = re.search(r'(?<!\S)H=(.*?)(?=\s(?:[A-Z]|id|T)=|$)', rest)
-            ipmatch = IP_BRACKETS.search(h_field.group(1)) if h_field else None
-            ip_val = ipmatch.group(1) if ipmatch else ''
-
-            # Filtros por cuenta o dominio
-            if target_email and sender != target_email and auth.lower() != target_email:
-                continue
-            if target_domain and (target_domain not in sender and target_domain not in auth.lower()):
-                continue
-
-            if ip_val in ('127.0.0.1', '::1'):
-                has_localhost_sender = True
-
-            arrivals[msgid] = {
-                'timestamp': timestamp,
-                'sender': sender,
-                'auth': auth,
-                'user': user_field,
-                'ip': ip_val,
-                'subject': subj,
-                'raw': line
-            }
-            send_times.append(timestamp)
-            counters['accepted'] += 1
-            senders[sender or '(desconocido)'] += 1
-            if subj != '(asunto no registrado)':
-                subjects[subj] += 1
-                subject_details[subj].append((timestamp.strftime('%Y-%m-%d %H:%M:%S'), sender, ip_val))
-            if ip_val:
-                ips[ip_val] += 1
-            if auth:
-                auth_users[auth] += 1
-
-            if len(raw_evidence_exim_arrivals) < 10:
-                raw_evidence_exim_arrivals.append(line)
-
-        elif flag in ('=>', '->'):
-            # Entrega realizada
-            if msgid not in arrivals and (target_email or target_domain):
-                continue
-            dest = clean_address(extract_addr(rest))
-            recipients[dest] += 1
-            counters['delivery_ok'] += 1
-            if len(raw_evidence_exim_deliveries) < 10:
-                raw_evidence_exim_deliveries.append(line)
-
-        elif flag == '**':
-            # Fallo permanente (Rebote / Rechazo)
-            if msgid not in arrivals and (target_email or target_domain):
-                continue
-            dest = clean_address(extract_addr(rest))
-            reason = rest.split(' SMTP error from remote mail server', 1)
-            detail = 'SMTP error from remote mail server' if len(reason) > 1 else (rest[-120:] or '(sin detalle)')
-            fail_reasons[detail] += 1
-            counters['delivery_fail'] += 1
-            failures.append({'msgid': msgid, 'dest': dest, 'detail': detail, 'raw': line})
-            if len(raw_evidence_exim_failures) < 10:
-                raw_evidence_exim_failures.append(line)
-
-        elif flag == '==':
-            # Diferimiento
-            if msgid not in arrivals and (target_email or target_domain):
-                continue
-            detail = rest[-120:] or '(sin detalle)'
-            defer_reasons[detail] += 1
-            counters['delivery_defer'] += 1
-
-    # 2. Correlación Dovecot (IMAP/POP3)
-    dovecot_logins_ok = collections.Counter()
-    dovecot_logins_fail = collections.Counter()
-    dovecot_ips = collections.Counter()
-    dovecot_ip_match_sender = collections.Counter()
-
-    sender_ips_set = set(ips.keys())
-
-    if mail_files:
-        for line in read_lines(mail_files, counters):
-            ts = parse_syslog_time(line, now)
-            if not ts or not (since <= ts <= now):
-                continue
-            if 'dovecot' not in line.lower():
-                continue
-
-            failed = bool(re.search(r'auth(?:entication)? failed|authentication failure|password mismatch|unknown user|user not found|auth_failed', line, re.I))
-            success = bool(re.search(r'\b(?:Login:|Logged in:)\s*user=', line, re.I))
-            if not failed and not success:
-                continue
-
-            u_match = re.search(r'\buser=<([^>]*)>|\buser=([^\s,;]+)', line)
-            user_found = clean_address(u_match.group(1) or u_match.group(2)) if u_match else ''
-            ip_match = re.search(r'\brip=([^,\s]+)', line)
-            ip_found = ip_match.group(1) if ip_match else ''
-
-            # Filtro por usuario o dominio
-            if target_email and user_found and user_found != target_email:
-                continue
-            if target_domain and user_found and target_domain not in user_found:
-                continue
-
-            if ip_found:
-                dovecot_ips[ip_found] += 1
-                if ip_found in sender_ips_set:
-                    dovecot_ip_match_sender[ip_found] += 1
-
-            if success:
-                counters['dovecot_ok'] += 1
-                dovecot_logins_ok[user_found or '(desconocido)'] += 1
-                if len(raw_evidence_dovecot) < 10:
-                    raw_evidence_dovecot.append(line)
-            if failed:
-                counters['dovecot_fail'] += 1
-                dovecot_logins_fail[user_found or '(desconocido)'] += 1
-                if len(raw_evidence_dovecot) < 10:
-                    raw_evidence_dovecot.append(line)
-
-    # 3. Detección Webmail & X-Forwarded-For si hubo envíos desde 127.0.0.1
-    forwarder_ips = collections.Counter()
-    raw_evidence_forwarders = []
-
-    if has_localhost_sender or (target_email and '127.0.0.1' in ips):
-        target_emails = [target_email] if target_email else list(senders.keys())[:10]
-        # Determinar usuario de cPanel si es posible
-        cpanel_user = target_email.split('@')[0] if target_email else None
-        forwarder_ips, raw_evidence_forwarders = search_webmail_forwarder(
-            access_files,
-            target_user=cpanel_user,
-            target_emails=target_emails,
-            send_times=send_times,
-            window_seconds=180
-        )
-
-    # Construcción del Reporte
-    out = []
-    out.append("=" * 80)
-    out.append("01. ABUSE MAIL INVESTIGATOR — REPORTE DE AUDITORÍA FORENSE")
-    out.append("=" * 80)
-    out.append("Servidor: %s" % server.upper())
-    out.append("Período analizado: %s a %s (hora local)" % (
-        since.strftime('%Y-%m-%d %H:%M:%S'),
-        now.strftime('%Y-%m-%d %H:%M:%S')
-    ))
-    if target_email:
-        out.append("Filtro específico por cuenta: %s" % target_email)
-    elif target_domain:
-        out.append("Filtro específico por dominio: %s" % target_domain)
-    else:
-        out.append("Modo: Análisis general del servidor")
-    out.append("Archivos leídos: Exim (%d) | Dovecot/Syslog (%d) | Web/Paneles (%d)" % (
-        len(exim_files), len(mail_files), len(access_files)
-    ))
-    out.append("-" * 80)
-    out.append("RESUMEN OPERATIVO:")
-    out.append("  Envíos contabilizados (<=):        %d" % counters['accepted'])
-    out.append("  Entregas realizadas (=> / ->):     %d" % counters['delivery_ok'])
-    out.append("  Fallos / Rebotes permanentes (**): %d" % counters['delivery_fail'])
-    out.append("  Diferimientos / Retrasos (==):     %d" % counters['delivery_defer'])
-    out.append("  Ejecuciones de script (cwd=):      %d" % counters['cwd_events'])
-    out.append("  Logins Dovecot exitosos:           %d" % counters['dovecot_ok'])
-    out.append("  Fallos autenticación Dovecot:      %d" % counters['dovecot_fail'])
-    out.append("=" * 80)
-
-    # Secciones detalladas
-    build_report_section(out, "TOP REMITENTES (From / <=)", senders, args.top, unit='correos')
-    build_report_section(out, "TOP CUENTAS AUTENTICADAS (A= en Exim)", auth_users, args.top, unit='envíos')
-    build_report_section(out, "TOP IPs ORIGEN EN EXIM (H=)", ips, args.top, unit='envíos')
-
-    if '127.0.0.1' in ips or '::1' in ips:
-        out.append("\n[!] ALERTA: Se detectaron envíos originados desde localhost (127.0.0.1 / Webmail).")
-        if forwarder_ips:
-            build_report_section(
-                out,
-                "IPs REALES DETECTADAS VÍA X-FORWARDED-FOR (Webmail / cPanel Access Log)",
-                forwarder_ips,
-                args.top,
-                unit='solicitudes'
-            )
-        else:
-            out.append("    No se localizaron registros correlacionados en access_log para la ventana de tiempo.")
-
-    build_report_section(out, "TOP ASUNTOS REPETIDOS (T=)", subjects, args.top, unit='repeticiones')
-    build_report_section(out, "TOP DESTINATARIOS (=> / ->)", recipients, args.top, unit='recibidos')
-    build_report_section(out, "TOP DIRECTORIOS DE EJECUCIÓN (cwd= scripts PHP/CGI)", cwd_dirs, args.top, unit='invocaciones')
-    build_report_section(out, "TOP MOTIVOS DE RECHAZO / REBOTE (**)", fail_reasons, args.top, unit='eventos')
-    build_report_section(out, "TOP MOTIVOS DE DIFERIMIENTO (==)", defer_reasons, args.top, unit='eventos')
-
-    # Correlación Dovecot
-    out.append("\n" + "=" * 80)
-    out.append("CORRELACIÓN DOVECOT (IMAP / POP3):")
-    out.append("=" * 80)
-    if dovecot_ip_match_sender:
-        build_report_section(
-            out,
-            "[!] COINCIDENCIAS: IPs que enviaron correos y registraron accesos IMAP/POP3",
-            dovecot_ip_match_sender,
-            args.top,
-            unit='coincidencias'
-        )
-    else:
-        out.append("[i] No se encontraron IPs de envío que coincidan exactamente con logins IMAP/POP3 en este período.")
-
-    build_report_section(out, "Logins Dovecot Exitosos por Usuario", dovecot_logins_ok, args.top, unit='logins')
-    build_report_section(out, "Intentos Fallidos Dovecot por Usuario", dovecot_logins_fail, args.top, unit='fallos')
-    build_report_section(out, "IPs con Accesos Dovecot", dovecot_ips, args.top, unit='conexiones')
-
-    # ==============================================================================
-    # SECCIÓN DE EVIDENCIA PARA IRIS (LÍNEAS CRUDAS DE LOG)
-    # ==============================================================================
-    out.append("\n" + "=" * 80)
-    out.append("EVIDENCIA PARA IRIS (LÍNEAS CRUDAS / LOG SNIPPETS COMPLETOS)")
-    out.append("Copiar y pegar las siguientes secciones directamente en el caso de IRIS:")
-    out.append("=" * 80)
-
-    # 1. Snippets de Llegada Exim
-    out.append("\n--- [EVIDENCIA 1/5] REGISTROS DE RECEPCIÓN / ENVÍO EN EXIM (<=) ---")
-    if raw_evidence_exim_arrivals:
-        for line in raw_evidence_exim_arrivals[:8]:
-            out.append(line)
-    else:
-        out.append("(Sin registros de recepción disponibles)")
-
-    # 2. Snippets de Entrega
-    out.append("\n--- [EVIDENCIA 2/5] REGISTROS DE ENTREGA EN EXIM (=>) ---")
-    if raw_evidence_exim_deliveries:
-        for line in raw_evidence_exim_deliveries[:6]:
-            out.append(line)
-    else:
-        out.append("(Sin entregas registradas)")
-
-    # 3. Snippets de Rebotes/Fallos
-    out.append("\n--- [EVIDENCIA 3/5] REGISTROS DE RECHAZO / REBOTE EN EXIM (**) ---")
-    if raw_evidence_exim_failures:
-        for line in raw_evidence_exim_failures[:6]:
-            out.append(line)
-    else:
-        out.append("(Sin rebotes ni fallos registrados)")
-
-    # 4. Snippets de X-Forwarded-For Webmail
-    out.append("\n--- [EVIDENCIA 4/5] CORRELACIÓN WEBMAIL / X-FORWARDED-FOR (cPanel / DA Access Log) ---")
-    if raw_evidence_forwarders:
-        for line in raw_evidence_forwarders[:8]:
-            out.append(line)
-    else:
-        out.append("(No se registraron líneas de X-Forwarded-For o no aplicó para este caso)")
-
-    # 5. Snippets de Dovecot y Scripts cwd
-    out.append("\n--- [EVIDENCIA 5/5] REGISTROS DOVECOT / SCRIPTS CWD ---")
-    if raw_evidence_cwd:
-        out.append("[Scripts CWD detectados]")
-        for line in raw_evidence_cwd[:5]:
-            out.append(line)
-    if raw_evidence_dovecot:
-        out.append("[Logins Dovecot detectados]")
-        for line in raw_evidence_dovecot[:5]:
-            out.append(line)
-    if not raw_evidence_cwd and not raw_evidence_dovecot:
-        out.append("(Sin eventos de cwd ni logins Dovecot destacados)")
-
-    out.append("\n" + "=" * 80)
-    out.append("FIN DEL REPORTE")
-    out.append("=" * 80)
-
-    if sys.version_info[0] < 3:
-        out = [s.encode('utf-8', 'replace') if isinstance(s, unicode) else str(s) for s in out]
-
-    final_report = "\n".join(out) + "\n"
-
-    if args.output:
-        try:
-            if sys.version_info[0] < 3:
-                with open(args.output, 'w') as fh:
-                    fh.write(final_report)
+        if cwd_match:
+            _, pid, msgid, cwd, command = event.groups()
+            if cwd not in IGNORE_CWD and not re.search(r'(?<!\S)-(?:Mc|q\S*)\b', command):
+                cwd_events.append((timestamp, pid, msgid, cwd, line))
+            continue
+        _, pid, msgid, flag, rest = event.groups()
+        if flag in ('=>', '->', '**', '=='):
+            deliveries.append((timestamp, msgid, flag, rest, line))
+            continue
+        if flag != '<=' or msgid in arrivals:
+            continue
+        sender = clean_address(rest.split(None, 1)[0]) if rest else ''
+        protocol = field('P', rest).lower()
+        auth_field = field('A', rest)
+        # Exim registra A=autenticador:identidad[:identidad_autorizada].
+        identity = clean_address(auth_field.split(':')[1]) if ':' in auth_field else ''
+        local_user = clean_address(field('U', rest))
+        host = re.search(r'(?<!\S)H=(.*?)(?=\s(?:[A-Z]|id)=|$)', rest)
+        peer_match = IP_BRACKETS.findall(host.group(1)) if host else []
+        peer = normalize_ip(peer_match[-1]) if peer_match else None
+        if not is_outbound_arrival(sender, protocol, auth_field, local_user, peer):
+            continue
+        if not any(matches_account(value, target_email, target_domain)
+                   for value in (sender, identity)):
+            continue
+        subject = clean_subject(field('T', rest))
+        arrivals[msgid] = timestamp
+        if pid:
+            arrivals_by_pid[pid].append((timestamp, msgid))
+        senders[sender] += 1
+        if subject != '(asunto no registrado)':
+            subjects[subject] += 1
+        if peer:
+            ips[peer] += 1
+        if identity:
+            auth_users[identity] += 1
+        if peer and identity:
+            sent = local_to_utc(timestamp)
+            if peer == '::1' or peer.startswith('127.'):
+                local_sends[identity].append(sent)
             else:
-                with open(args.output, 'w', encoding='utf-8') as fh:
-                    fh.write(final_report)
-            print("[+] Reporte de auditoría guardado exitosamente en: %s" % args.output)
-        except (OSError, IOError) as e:
-            print("[!] Error al guardar el reporte: %s" % e, file=sys.stderr)
-            print(final_report)
-    else:
-        print(final_report)
+                smtp_sessions[(identity, peer)].append(sent)
+        record('Exim — envíos salientes', line)
+
+    delivery_labels = {'=>': 'Entregas', '->': 'Entregas', '**': 'Fallos permanentes', '==': 'Diferimientos'}
+    seen_deliveries = set()
+    for timestamp, msgid, flag, rest, line in deliveries:
+        if msgid not in arrivals or timestamp < arrivals[msgid] or line in seen_deliveries:
+            continue
+        seen_deliveries.add(line)
+        label = delivery_labels[flag]
+        counters[label] += 1
+        if flag in ('=>', '->'):
+            recipients[clean_address(extract_addr(rest))] += 1
+        else:
+            detail = redact(rest).partition(' SMTP error from remote mail server')
+            reason = 'SMTP error from remote mail server' if detail[1] else detail[0][-120:]
+            reasons = failure_reasons if flag == '**' else defer_reasons
+            reasons[reason or '(sin detalle)'] += 1
+        record(u'Exim — ' + label, line)
+
+    seen_cwd = set()
+    for timestamp, pid, msgid, cwd, line in cwd_events:
+        if line in seen_cwd:
+            continue
+        seen_cwd.add(line)
+        if msgid:
+            related = msgid in arrivals and abs((arrivals[msgid] - timestamp).total_seconds()) <= 10
+        else:
+            candidates = [message for sent, message in arrivals_by_pid.get(pid, ())
+                          if 0 <= (sent - timestamp).total_seconds() <= 10]
+            related = len(candidates) == 1
+        if related:
+            cwd_dirs[cwd] += 1
+            record('Exim — cwd correlacionado por ID o PID', line)
+        elif not (target_email or target_domain) and not msgid:
+            counters['cwd_sin_vinculo'] += 1
+            record('Exim — cwd sin vínculo verificable', line)
+
+    dovecot_ok, dovecot_fail, dovecot_links = [collections.Counter() for _ in range(3)]
+    utc_since, utc_now = local_to_utc(since), local_to_utc(now)
+    for line in read_lines(mail_files, source_stats['Dovecot']):
+        if not re.search(r'\bdovecot(?:\[\d+\])?:', line, re.I):
+            continue
+        stamp = parse_syslog_time(line, now)
+        if stamp is None or not utc_since <= stamp <= utc_now:
+            continue
+        failed = bool(re.search(
+            r'auth(?:entication)? failed|authentication failure|password mismatch|unknown user|user not found|auth_failed',
+            line, re.I))
+        success = bool(re.search(r'\b(?:imap|pop3|submission)-login:\s*(?:Info:\s*)?(?:Login|Logged in):\s*user=', line, re.I))
+        if not (failed or success):
+            continue
+        user = re.search(r'\buser=(?:<([^>]*)>|([^\s,;]+))', line)
+        identity = clean_address(user.group(1) or user.group(2)) if user else ''
+        if not matches_account(identity, target_email, target_domain):
+            continue
+        remote = re.search(r'\brip=([^,\s]+)', line)
+        peer = normalize_ip(remote.group(1)) if remote else None
+        if failed:
+            dovecot_fail[identity or '(desconocido)'] += 1
+            record('Dovecot — autenticaciones fallidas', line)
+        else:
+            dovecot_ok[identity or '(desconocido)'] += 1
+            record('Dovecot — autenticaciones exitosas', line)
+            if any(0 <= (sent - stamp).total_seconds() <= 300
+                   for sent in smtp_sessions.get((identity, peer), ())):
+                dovecot_links[u'%s %s' % (identity, peer)] += 1
+                record('Dovecot — acceso correlacionado', line)
+
+    xff, web_lines = search_webmail_forwarder(access_files if local_sends else [],
+                                              local_sends, proxies, source_stats['Webmail/XFF'])
+    if web_lines:
+        evidence[u'Webmail/XFF — accesos correlacionados'] = web_lines
+    exim_finding = u'Exim: %d envíos salientes, %d entregas, %d fallos, %d diferimientos.' % (
+        len(arrivals), counters['Entregas'], counters['Fallos permanentes'], counters['Diferimientos'])
+    cwd_finding = u'Exim cwd: %d vinculados, %d sin vínculo en auditoría general.' % (
+        sum(cwd_dirs.values()), counters['cwd_sin_vinculo'])
+    dovecot_finding = u'Dovecot: %d éxitos, %d fallos, %d accesos previos por cuenta e IP (hasta 5 min).' % (
+        sum(dovecot_ok.values()), sum(dovecot_fail.values()), sum(dovecot_links.values()))
+    webmail_finding = u'Webmail/XFF: %d accesos POST próximos a un envío local de la misma cuenta (±180 s).' % (
+        sum(xff.values()))
+    out = [
+        'Fuente o herramienta de investigación',
+        '01. Abuse Mail Investigator (%s)' % server,
+        'Título/resumen de consulta',
+        u'Correo saliente para %s de %s a %s (hora local)' % (target_email or target_domain or server, since, now),
+        'Hallazgos principales',
+        exim_finding, cwd_finding, dovecot_finding, webmail_finding,
+    ]
+    for source, paths in [('Exim', exim_files), ('Dovecot', mail_files), ('Webmail/XFF', access_files)]:
+        stats = source_stats[source]
+        out.append(u'%s: %d archivos localizados, %d aperturas intentadas, %d errores de lectura.' % (
+            source, len(paths), stats['files_read'], stats['read_errors']))
+    for title, counts in [
+        ('Exim — remitentes', senders), ('Exim — identidades autenticadas', auth_users),
+        ('Exim — connection_ip', ips), ('Exim — asuntos', subjects), ('Exim — destinatarios', recipients),
+        ('Exim — directorios cwd vinculados', cwd_dirs),
+        ('Exim — motivos de fallo', failure_reasons), ('Exim — motivos de diferimiento', defer_reasons),
+        ('Dovecot — éxitos por cuenta', dovecot_ok),
+        ('Dovecot — fallos por cuenta', dovecot_fail), ('Dovecot — accesos correlacionados', dovecot_links),
+        ('Webmail/XFF — IP de conexión, proxies y origen', xff),
+    ]:
+        build_report_section(out, title, counts, args.top)
+    out.extend(['', 'Detalles forenses y evidencia'])
+    for source, title, finding in [
+        ('Exim', 'Correo saliente y entregas', u'%s %s' % (exim_finding, cwd_finding)),
+        ('Dovecot', 'Autenticaciones de correo', dovecot_finding),
+        ('Webmail/XFF', 'Accesos próximos a envíos locales', webmail_finding),
+    ]:
+        out.extend(['', u'--- [NOTA IRIS] Fuente: %s ---' % source,
+                    u'Título / Resumen: %s' % title, u'Hallazgos: %s' % finding,
+                    'Evidencia cruda:'])
+        sections = [key for key in sorted(evidence) if key.startswith(source)]
+        for key in sections:
+            out.append(key)
+            out.extend(evidence[key])
+        if not sections:
+            out.append('Sin líneas coincidentes.')
+    write_report(out, args.output)
 
 
 if __name__ == '__main__':
     main()
-

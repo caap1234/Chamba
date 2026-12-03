@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+from __future__ import print_function, absolute_import, division, unicode_literals
 """
 04. Account Access Investigator
 Plataformas: cPanel, WHM, DirectAdmin y SSH (Linux)
@@ -9,13 +10,15 @@ Uso:
   python3 04_account_access_investigator.py --server directadmin --ip 198.51.100.25
   python3 04_account_access_investigator.py --user root --days 1
 
-Investiga accesos exitosos y fallidos a paneles de control (cPanel, WHM, Webmail, DirectAdmin)
-y accesos SSH. Correlaciona acciones administrativas (File Manager, creación de correos,
-cambios de contraseña) con IPs y marcas de tiempo exactas.
-Incluye sección de evidencia con líneas completas de logs listas para Iris.
+Audita accesos exitosos y fallidos a paneles (cPanel, WHM, Webmail, DirectAdmin) y SSH.
+Correlaciona access_log, session_log y login_log para identificar cómo se creó cada
+sesión SSO, quién la originó (root, reseller, usuario, API, formulario path=form,
+suplantación / possessed), IP de conexión vs proxy vs origen X-Forwarded-For, e
+intentos fallidos relacionados. Genera notas independientes listas para IRIS SOC Abuse Sync.
 """
 
 import argparse
+import bz2
 import collections
 import datetime as dt
 import glob
@@ -23,42 +26,364 @@ import gzip
 import io
 import os
 import re
+import socket
 import subprocess
 import sys
+import time
+import zlib
+
+try:
+    import lzma
+except ImportError:
+    lzma = None
+
+try:
+    input = raw_input
+except NameError:
+    pass
 
 MONTHS = {
     'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
     'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12
 }
 
+EPOCH = dt.datetime(1970, 1, 1)
+
+# Regex compiladas
 CPANEL_LOGIN_REGEX = re.compile(
-    r'^\[([^\]]+)\]\s+info\s+\[(\w+)\]\s+([0-9a-fA-F:.]+)\s+-\s+(\S+)\s+"(?:[A-Z]+\s+)?([^"\s]+)?(?:[^"]*)?"\s+(FAILED|SUCCESS|LOGIN|AUTHENTICATED)\s*(.*)$',
-    re.I
+    r'^\[([^\]]+)\]\s+\w+\s+\[([^\]]+)\]\s+(\S+)\s+-\s+(\S+)\s+"([^"]*)"\s+(.*)$'
 )
-
-# Línea típica de cPanel access_log:
-# 127.0.0.1 - seguric1 [11/02/2026:16:04:03 -0000] "POST /cpsess1985652696/execute/ResourceUsage/get_usages HTTP/1.1" 200 0 ... "X-Forwarded-For: 72.249.55.58" 2083
+CPANEL_SESSION_REGEX = re.compile(
+    r'^\[([^\]]+)\]\s+\w+\s+\[([^\]]+)\]\s+(\S+)\s+(.*)$'
+)
 CPANEL_ACCESS_REGEX = re.compile(
-    r'^(\S+)\s+-\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+([^"\s]+)(?:\s+HTTP/[0-9.]+)?(?:.*)?"\s+(\d{3})\s+(\S+)(?:\s+"([^"]*)"\s+"([^"]*)")?(?:\s+"([^"]*)")?(?:\s+"([^"]*)"\s+(\d+))?'
+    r'^(\S+)\s+-\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+([^"\s]+)(?:\s+HTTP/[0-9.]+)?"\s+(\d{3})\s+(\S+)(.*)$'
 )
-
 DA_LOGIN_REGEX = re.compile(
-    r'^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d)\s+ip=([0-9a-fA-F:.]+)\s+user=(\S+)\s+result=(successful|failed|success)',
+    r'^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d)\s+ip=([^\s]+)\s+user=(\S+)\s+result=(successful|failed|success|failure)(.*)$',
     re.I
 )
+DA_SYSTEM_DATE_REGEX = re.compile(r'^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d)\s+(.*)$')
 
-SSH_ACCEPTED_REGEX = re.compile(
-    r'^([A-Z][a-z]{2}\s+\d+\s+\d\d:\d\d:\d\d).*sshd\[\d+\]:\s+Accepted\s+(\S+)\s+for\s+(\S+)\s+from\s+([0-9a-fA-F:.]+)\s+port\s+\d+'
+SSH_SYSLOG_PREFIX = r'^([A-Z][a-z]{2}\s+\d{1,2}\s+\d\d:\d\d:\d\d)\s+\S+\s+sshd\[\d+\]:\s+(.*)$'
+SSH_ISO_PREFIX = r'^(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)\s+\S+\s+sshd\[\d+\]:\s+(.*)$'
+SSH_SYSLOG_RE = re.compile(SSH_SYSLOG_PREFIX)
+SSH_ISO_RE = re.compile(SSH_ISO_PREFIX)
+
+SSH_ACCEPTED_MSG_RE = re.compile(
+    r'^Accepted\s+(\S+)\s+for\s+(\S+)\s+from\s+([^\s]+)\s+port\s+\d+'
 )
-SSH_FAILED_REGEX = re.compile(
-    r'^([A-Z][a-z]{2}\s+\d+\s+\d\d:\d\d:\d\d).*sshd\[\d+\]:\s+(?:Failed password|Invalid user)\s+(?:invalid user\s+)?for\s+(\S+)\s+from\s+([0-9a-fA-F:.]+)\s+port\s+\d+'
+SSH_FAILED_MSG_RE = re.compile(
+    r'^Failed\s+\S+\s+for\s+(?:invalid\s+user\s+)?(\S+)\s+from\s+([^\s]+)\s+port\s+\d+'
 )
+SSH_INVALID_USER_RE = re.compile(
+    r'^Invalid\s+user\s+(\S+)\s+from\s+([^\s]+)(?:\s+port\s+\d+)?'
+)
+
+XFF_HEADER_RE = re.compile(r'X-Forwarded-For:\s*([^\r\n"\]]+)', re.I)
+CPSESS_RE = re.compile(r'(cpsess[0-9a-zA-Z]+)')
+SESSION_KV_RE = re.compile(r'(session_id|session|sid|token|api_token|accesshash|key|pass|password|secret|auth)=([^&\s"\']+)', re.I)
+AUTH_HEADER_RE = re.compile(r'(Authorization:\s*(?:Bearer|Basic|whm|cpanel)\s+)([^\r\n"\']+)', re.I)
+COOKIE_RE = re.compile(r'((?:PHPSESSID|WHM_SESSION|cprelogin|cpsession|session)=)([^;\s"\']+)', re.I)
+
+
+def setup_stdio():
+    if sys.version_info[0] >= 3:
+        if (getattr(sys.stdout, 'encoding', None) or '').lower() != 'utf-8' and hasattr(sys.stdout, 'buffer'):
+            sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+        if (getattr(sys.stderr, 'encoding', None) or '').lower() != 'utf-8' and hasattr(sys.stderr, 'buffer'):
+            sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+
+
+def dt_to_epoch(d):
+    return (d - EPOCH).total_seconds()
+
+
+def local_utc_offset_seconds():
+    if time.daylight and time.localtime().tm_isdst:
+        return -time.altzone
+    return -time.timezone
+
+
+def normalize_to_local_naive(dt_naive, tz_str):
+    if not dt_naive or not tz_str:
+        return dt_naive
+    tz_str = tz_str.strip()
+    if tz_str == 'Z':
+        offset_sec = 0
+    else:
+        m = re.match(r'^([+-])(\d\d):?(\d\d)$', tz_str)
+        if not m:
+            return dt_naive
+        sign = 1 if m.group(1) == '+' else -1
+        offset_sec = sign * (int(m.group(2)) * 3600 + int(m.group(3)) * 60)
+    utc_dt = dt_naive - dt.timedelta(seconds=offset_sec)
+    return utc_dt + dt.timedelta(seconds=local_utc_offset_seconds())
+
+
+def is_valid_ip(ip_str):
+    if not ip_str:
+        return False
+    ip_clean = ip_str.strip()
+    if ip_clean.startswith('[') and ']' in ip_clean:
+        ip_clean = ip_clean[1:ip_clean.index(']')]
+    if '%' in ip_clean:
+        ip_clean = ip_clean.split('%', 1)[0]
+    try:
+        socket.inet_aton(ip_clean)
+        return ip_clean.count('.') == 3
+    except socket.error:
+        pass
+    try:
+        if hasattr(socket, 'inet_pton'):
+            socket.inet_pton(socket.AF_INET6, ip_clean)
+            return True
+    except socket.error:
+        pass
+    return False
+
+
+def normalize_ip(ip_str):
+    if not ip_str:
+        return ''
+    s = ip_str.strip()
+    if s.startswith('[') and ']' in s:
+        s = s[1:s.index(']')]
+    if s.startswith('::ffff:'):
+        cand = s[7:]
+        if is_valid_ip(cand):
+            return cand
+    return s
+
+
+def is_private_or_loopback(ip_str):
+    ip = normalize_ip(ip_str)
+    if not is_valid_ip(ip):
+        return False
+    if ip.startswith('127.') or ip == '::1':
+        return True
+    if ip.startswith('10.') or ip.startswith('192.168.'):
+        return True
+    if ip.startswith('172.'):
+        try:
+            oct2 = int(ip.split('.')[1])
+            return 16 <= oct2 <= 31
+        except (ValueError, IndexError):
+            return False
+    if ip.lower().startswith('fc') or ip.lower().startswith('fd') or ip.lower().startswith('fe80:'):
+        return True
+    return False
+
+
+def extract_ip_chain(peer_ip, line):
+    """
+    Diferencia connection_ip (peer), proxy_ips y origin_ip verificable.
+    Solo confía en X-Forwarded-For cuando la IP de conexión es loopback/privada/proxy local.
+    """
+    conn_ip = normalize_ip(peer_ip) if is_valid_ip(peer_ip) else ''
+    xff_ips = []
+    m_xff = XFF_HEADER_RE.search(line)
+    if m_xff:
+        raw_parts = [p.strip() for p in m_xff.group(1).split(',')]
+        for p in raw_parts:
+            np = normalize_ip(p)
+            if is_valid_ip(np):
+                xff_ips.append(np)
+
+    trusted_peer = is_private_or_loopback(conn_ip)
+    origin_ip = conn_ip
+    proxy_ips = []
+    xff_verified = False
+
+    if xff_ips:
+        if trusted_peer:
+            xff_verified = True
+            # Primer IP pública no privada de izquierda a derecha, o primera IP válida
+            non_priv = [x for x in xff_ips if not is_private_or_loopback(x)]
+            origin_ip = non_priv[0] if non_priv else xff_ips[0]
+            proxy_ips = [x for x in xff_ips if x != origin_ip]
+            if conn_ip and conn_ip not in proxy_ips:
+                proxy_ips.append(conn_ip)
+        else:
+            # Peer externo: XFF no verificable (posible spoofing)
+            proxy_ips = list(xff_ips)
+
+    return {
+        'connection_ip': conn_ip or 'N/A',
+        'proxy_ips': proxy_ips,
+        'origin_ip': origin_ip or 'N/A',
+        'xff_ips': xff_ips,
+        'xff_verified': xff_verified,
+    }
+
+
+def redact_sensitive(text):
+    """Redacta tokens, session_id, cpsess y credenciales sin alterar estructura del log."""
+    if not text:
+        return text
+    out = CPSESS_RE.sub('cpsess[REDACTED]', text)
+    out = SESSION_KV_RE.sub(r'\1=[REDACTED]', out)
+    out = AUTH_HEADER_RE.sub(r'\1[REDACTED]', out)
+    out = COOKIE_RE.sub(r'\1[REDACTED]', out)
+    return out
+
+
+def run_cmd(args, timeout_sec=5):
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if sys.version_info[0] >= 3:
+            try:
+                stdout_b, stderr_b = proc.communicate(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return 1, '', 'timeout'
+        else:
+            stdout_b, stderr_b = proc.communicate()
+        stdout_s = stdout_b.decode('utf-8', 'replace') if isinstance(stdout_b, bytes) else stdout_b
+        stderr_s = stderr_b.decode('utf-8', 'replace') if isinstance(stderr_b, bytes) else stderr_b
+        return proc.returncode, stdout_s, stderr_s
+    except Exception as e:
+        return 1, '', str(e)
+
+
+def open_log_lines(path):
+    """Lee archivos planos, .gz, .bz2 y .xz en Python 2.7 y 3.6+."""
+    if path.endswith('.gz'):
+        try:
+            fh = gzip.open(path, 'rb')
+        except (OSError, IOError):
+            return
+        try:
+            for raw in fh:
+                yield raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
+        except (OSError, IOError, EOFError, zlib.error):
+            return
+        finally:
+            try:
+                fh.close()
+            except Exception:
+                pass
+    elif path.endswith('.bz2'):
+        try:
+            fh = bz2.BZ2File(path, 'rb')
+        except (OSError, IOError):
+            return
+        try:
+            for raw in fh:
+                yield raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
+        except (OSError, IOError, EOFError):
+            return
+        finally:
+            try:
+                fh.close()
+            except Exception:
+                pass
+    elif path.endswith('.xz'):
+        if lzma is not None:
+            try:
+                with lzma.open(path, 'rb') as fh:
+                    for raw in fh:
+                        yield raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
+                return
+            except Exception:
+                return
+        rc, out, _ = run_cmd(['xz', '-dc', path], timeout_sec=15)
+        if rc == 0:
+            for l in out.splitlines():
+                yield l + '\n'
+    else:
+        try:
+            with io.open(path, 'r', encoding='utf-8', errors='replace') as fh:
+                for l in fh:
+                    yield l
+        except (OSError, IOError):
+            return
+
+
+def get_log_files(patterns):
+    """Descubre archivos activos, rotados y comprimidos deduplicados por realpath."""
+    seen_real = set()
+    files = []
+    for pat in patterns:
+        candidates = glob.glob(pat) + glob.glob(pat + '.*') + glob.glob(pat + '-*')
+        parent = os.path.dirname(pat)
+        base = os.path.basename(pat)
+        archive_dir = os.path.join(parent, 'archive')
+        if os.path.isdir(archive_dir):
+            candidates.extend(glob.glob(os.path.join(archive_dir, base + '*')))
+        for f in candidates:
+            if not os.path.isfile(f):
+                continue
+            if f.endswith('.offset') or f.endswith('.idx'):
+                continue
+            rp = os.path.realpath(f)
+            if rp in seen_real:
+                continue
+            seen_real.add(rp)
+            files.append(f)
+    return sorted(files, key=lambda x: (os.path.getmtime(x) if os.path.exists(x) else 0, x))
+
+
+def parse_cpanel_date(date_str):
+    if not date_str:
+        return None
+    # ISO: 2026-11-02 16:04:03 [-0600]
+    m_iso = re.search(r'(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.\d+)?\s*(Z|[+-]\d\d:?\d\d)?', date_str)
+    if m_iso:
+        try:
+            base = dt.datetime.strptime(m_iso.group(1) + ' ' + m_iso.group(2), '%Y-%m-%d %H:%M:%S')
+            return normalize_to_local_naive(base, m_iso.group(3))
+        except ValueError:
+            pass
+    # cPanel access_log numérico: 11/02/2026:16:04:03 -0000 (MM/DD/YYYY o DD/MM/YYYY)
+    m_num = re.search(r'(\d{1,2})/(\d{1,2})/(\d{4}):(\d\d:\d\d:\d\d)\s*(Z|[+-]\d\d:?\d\d)?', date_str)
+    if m_num:
+        p1, p2, year, clock, tz = m_num.groups()
+        v1, v2 = int(p1), int(p2)
+        if v1 > 12:
+            day, mon = v1, v2
+        else:
+            mon, day = v1, v2
+        try:
+            base = dt.datetime.strptime('%04d-%02d-%02d %s' % (int(year), mon, day, clock), '%Y-%m-%d %H:%M:%S')
+            return normalize_to_local_naive(base, tz)
+        except ValueError:
+            pass
+    # CLF: 02/Nov/2026:16:04:03 -0000
+    m_clf = re.search(r'(\d{1,2})/([A-Za-z]{3})/(\d{4}):(\d\d:\d\d:\d\d)\s*(Z|[+-]\d\d:?\d\d)?', date_str)
+    if m_clf:
+        day, mon, year, clock, tz = m_clf.groups()
+        month = MONTHS.get(mon.capitalize())
+        if month:
+            try:
+                base = dt.datetime.strptime('%04d-%02d-%02d %s' % (int(year), month, int(day), clock), '%Y-%m-%d %H:%M:%S')
+                return normalize_to_local_naive(base, tz)
+            except ValueError:
+                pass
+    return None
+
+
+def parse_syslog_date(date_str, now):
+    try:
+        parts = date_str.split()
+        month = MONTHS.get(parts[0].capitalize())
+        if not month:
+            return None
+        day = int(parts[1])
+        clock = parts[2]
+        cand = dt.datetime.strptime('%04d-%02d-%02d %s' % (now.year, month, day, clock), '%Y-%m-%d %H:%M:%S')
+        if cand > now + dt.timedelta(days=1):
+            cand = cand.replace(year=cand.year - 1)
+        return cand
+    except Exception:
+        return None
 
 
 def detect_server_type():
     if os.path.isdir('/usr/local/cpanel'):
         return 'cpanel'
-    if os.path.isdir('/usr/local/directadmin'):
+    if os.path.isdir('/usr/local/directadmin') or os.path.isdir('/var/log/directadmin'):
         return 'directadmin'
     return 'generic'
 
@@ -89,61 +414,79 @@ def prompt_server_type():
         print("[!] Opción inválida. Intenta nuevamente.")
 
 
-def get_log_files(patterns, since_dt=None):
-    cutoff = (since_dt - dt.timedelta(hours=6)).timestamp() if since_dt else None
-    matched = set()
-    for pat in patterns:
-        for f in glob.glob(pat + '*'):
-            if os.path.isfile(f) and not f.endswith('.offset'):
-                if cutoff:
-                    try:
-                        if os.path.getmtime(f) < cutoff:
-                            continue
-                    except OSError:
-                        pass
-                matched.add(f)
-    return sorted(matched, key=lambda x: (os.path.getmtime(x) if os.path.exists(x) else 0, x))
+def classify_cpanel_auth_mechanism(service, request_uri, extra_text):
+    """Identifica mecanismo de sesión/acceso: SSO, form, root, reseller, API, possessed."""
+    combined = '%s %s %s' % (service or '', request_uri or '', extra_text or '')
+    low = combined.lower()
+    tags = []
+
+    if 'possessed' in low or 'impersonat' in low:
+        tags.append('possessed/suplantación')
+    if 'path=form' in low or ('/login' in low and ('post' in low or 'login_only' in low)):
+        tags.append('form (path=form)' if 'path=form' in low else 'form')
+    if 'sso' in low or 'create_user_session' in low or 'xfer' in low or 'login_session' in low:
+        tags.append('SSO')
+    if '/json-api/' in low or '/xml-api/' in low or '/execute/' in low or 'api_token' in low or 'accesshash' in low or 'whm-api' in low:
+        tags.append('API')
+    if 'whostmgrd' in low:
+        tags.append('WHM')
+    elif 'webmaild' in low:
+        tags.append('Webmail')
+    elif 'cpaneld' in low:
+        tags.append('cPanel')
+
+    return tags if tags else ['panel']
 
 
-def parse_syslog_date(date_str, now):
-    try:
-        parts = date_str.split()
-        month = MONTHS.get(parts[0].capitalize(), 1)
-        day = int(parts[1])
-        clock = parts[2]
-        cand = dt.datetime.strptime('%04d-%02d-%02d %s' % (now.year, month, day, clock), '%Y-%m-%d %H:%M:%S')
-        if cand > now + dt.timedelta(days=1):
-            cand = cand.replace(year=cand.year - 1)
-        return cand
-    except Exception:
-        return None
+def extract_actors_from_cpanel(user_field, extra_text):
+    """Distingue actor originador vs cuenta efectiva (root, reseller, possessed)."""
+    effective_user = (user_field or '').strip()
+    actor_user = effective_user
+    low = (extra_text or '').lower()
+
+    # Ej: "possessed by root", "origin=root", "actor=reseller1", "root->cliente1"
+    m_poss = re.search(r'(?:possessed\s+by\s+|impersonat(?:ed|ing)\s+by\s+|origin_user=|actor=)([a-zA-Z0-9._-]+)', extra_text or '', re.I)
+    if m_poss:
+        actor_user = m_poss.group(1)
+    elif 'root' in low and effective_user and effective_user.lower() != 'root' and ('possessed' in low or 'whostmgrd' in low):
+        actor_user = 'root'
+
+    role = 'user'
+    if actor_user.lower() == 'root':
+        role = 'root'
+    elif actor_user and effective_user and actor_user.lower() != effective_user.lower():
+        role = 'reseller/admin'
+
+    return actor_user or '(desconocido)', effective_user or '(desconocido)', role
 
 
-def parse_cpanel_date(date_str):
-    # Formato: 2026-11-02 16:04:03 o 11/Feb/2026:16:04:03
-    m_iso = re.search(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', date_str)
-    if m_iso:
-        try:
-            return dt.datetime.strptime(m_iso.group(1), '%Y-%m-%d %H:%M:%S')
-        except ValueError:
-            pass
-    m_clf = re.search(r'(\d{1,2})/(\w{3})/(\d{4}):(\d\d:\d\d:\d\d)', date_str)
-    if m_clf:
-        day, mon, year, clock = m_clf.groups()
-        month = MONTHS.get(mon.capitalize(), 1)
-        try:
-            return dt.datetime.strptime('%04d-%02d-%02d %s' % (int(year), month, int(day), clock), '%Y-%m-%d %H:%M:%S')
-        except ValueError:
-            pass
-    return None
+def matches_ip_filter(target_ip, ip_info, line):
+    if not target_ip:
+        return True
+    t = normalize_ip(target_ip)
+    if ip_info:
+        return t in (ip_info['origin_ip'], ip_info['connection_ip'])
+    return bool(re.search(r'(?:^|[^0-9a-fA-F:.])%s(?:$|[^0-9a-fA-F:.])' % re.escape(t), line))
+
+def matches_user_filter(target_user, actor_user, effective_user):
+    if not target_user:
+        return True
+    tu = target_user.lower()
+    return (actor_user and actor_user.lower() == tu) or (effective_user and effective_user.lower() == tu)
+
+
+def format_ip_label(ip_info):
+    conn = ip_info['connection_ip']
+    orig = ip_info['origin_ip']
+    if ip_info['xff_ips']:
+        if ip_info['xff_verified'] and orig != conn:
+            return "%s [peer=%s, XFF verificado]" % (orig, conn)
+        return "%s [XFF=%s no verificado]" % (conn, ','.join(ip_info['xff_ips']))
+    return conn
 
 
 def main():
-    if (getattr(sys.stdout, 'encoding', None) or '').lower() != 'utf-8' and hasattr(sys.stdout, 'buffer'):
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-    if (getattr(sys.stderr, 'encoding', None) or '').lower() != 'utf-8' and hasattr(sys.stderr, 'buffer'):
-        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-
+    setup_stdio()
     epilog = (
         "Ejemplos de ejecución directa en terminal (One-liner):\n"
         "  python3 <(wget -qO- https://raw.githubusercontent.com/caap1234/Chamba/main/investigators/04_account_access_investigator.py) --user cliente1 --days 7\n"
@@ -151,13 +494,13 @@ def main():
         "  python3 <(wget -qO- https://raw.githubusercontent.com/caap1234/Chamba/main/investigators/04_account_access_investigator.py) --user root --days 3\n"
     )
     parser = argparse.ArgumentParser(
-        description='04. Account Access Investigator — Auditoría Forense de Logins en cPanel, WHM, DirectAdmin y SSH',
+        description='04. Account Access Investigator — Auditoría Forense de Logins, SSO y Sesiones en cPanel, WHM, DirectAdmin y SSH',
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument('--server', choices=['cpanel', 'directadmin', 'generic', 'auto'], default='auto')
-    parser.add_argument('--user', help='Filtrar por usuario cPanel / DirectAdmin / SSH')
-    parser.add_argument('--ip', help='Filtrar por IP de origen')
+    parser.add_argument('--user', help='Filtrar por usuario cPanel / DirectAdmin / SSH (actor o cuenta efectiva)')
+    parser.add_argument('--ip', help='Filtrar por IP de origen o conexión')
     parser.add_argument('--days', type=int, default=7, help='Días hacia atrás a investigar (def: 7)')
     parser.add_argument('--output', help='Ruta para guardar el reporte')
     parser.add_argument('--interactive', action='store_true', help='Ejecutar en modo interactivo')
@@ -179,312 +522,448 @@ def main():
     args = parser.parse_args()
 
     server = args.server
-    if args.interactive or server == 'auto':
-        detected = detect_server_type()
-        if args.interactive:
-            server = prompt_server_type()
-        else:
-            server = detected if detected != 'unknown' else 'generic'
+    if args.interactive:
+        server = prompt_server_type()
+    elif server == 'auto':
+        server = detect_server_type()
 
     target_user = args.user.strip() if args.user else None
     target_ip = args.ip.strip() if args.ip else None
 
     now = dt.datetime.now()
-    since = now - dt.timedelta(days=args.days)
+    since = now - dt.timedelta(days=max(0, args.days))
 
-    # Identificar rutas de logs
     panel_login_logs = []
+    panel_session_logs = []
     panel_access_logs = []
-    ssh_logs = []
-
-    # SSH logs
-    for s_path in ['/var/log/secure', '/var/log/auth.log']:
-        ssh_logs.extend(get_log_files([s_path], since_dt=since))
+    ssh_logs = get_log_files(['/var/log/secure', '/var/log/auth.log'])
 
     if server == 'cpanel':
-        panel_login_logs = get_log_files(['/usr/local/cpanel/logs/login_log'], since_dt=since)
-        panel_access_logs = get_log_files(['/usr/local/cpanel/logs/access_log'], since_dt=since)
+        panel_login_logs = get_log_files(['/usr/local/cpanel/logs/login_log'])
+        panel_session_logs = get_log_files(['/usr/local/cpanel/logs/session_log'])
+        panel_access_logs = get_log_files(['/usr/local/cpanel/logs/access_log'])
     elif server == 'directadmin':
-        panel_login_logs = get_log_files(['/var/log/directadmin/login.log'], since_dt=since)
-        panel_access_logs = get_log_files(['/var/log/directadmin/system.log'], since_dt=since)
+        panel_login_logs = get_log_files(['/var/log/directadmin/login.log'])
+        panel_access_logs = get_log_files(['/var/log/directadmin/system.log', '/var/log/directadmin/security.log'])
 
-    # Estadísticas
+    # Contadores y estructuras de correlación
     successful_panel_logins = collections.Counter()
     failed_panel_logins = collections.Counter()
+    sso_and_session_events = collections.Counter()
     successful_ssh_logins = collections.Counter()
     failed_ssh_logins = collections.Counter()
     admin_actions = collections.Counter()
-    ip_activity = collections.Counter()
+    denied_actions = collections.Counter()
+    ip_origin_activity = collections.Counter()
+    ip_conn_activity = collections.Counter()
 
-    # Evidencia Cruda
-    raw_panel_logins = []
-    raw_panel_actions = []
-    raw_ssh_logins = []
+    # Mapa de sesiones correlacionadas por cpsess / session_id
+    session_map = {}
+    unknown_sessions = set()
 
-    # 1. Parsear Panel Logins (cPanel o DirectAdmin)
+    raw_login_events = []
+    raw_session_events = []
+    raw_access_events = []
+    raw_ssh_events = []
+
+    files_read_login = 0
+    files_read_session = 0
+    files_read_access = 0
+    files_read_ssh = 0
+
+    # 1. Parsear login_log (cPanel o DirectAdmin)
     if server == 'cpanel':
         for path in panel_login_logs:
-            try:
-                opener = gzip.open if path.endswith('.gz') else open
-                with opener(path, 'rt', encoding='utf-8', errors='replace') as fh:
-                    for line in fh:
-                        if target_user and target_user.lower() not in line.lower():
-                            continue
-                        if target_ip and target_ip not in line:
-                            continue
+            files_read_login += 1
+            for raw_line in open_log_lines(path):
+                line_exact = raw_line.rstrip('\r\n')
+                m = CPANEL_LOGIN_REGEX.match(line_exact)
+                if not m:
+                    continue
+                date_str, service, peer_ip, user_f, req_str, tail = m.groups()
+                t_log = parse_cpanel_date(date_str)
+                if t_log and not (since <= t_log <= now):
+                    continue
 
-                        # Extraer fecha
-                        m_date = re.search(r'\[([^\]]+)\]', line)
-                        if m_date:
-                            t_log = parse_cpanel_date(m_date.group(1))
-                            if t_log and not (since <= t_log <= now):
-                                continue
+                ip_info = extract_ip_chain(peer_ip, line_exact)
+                actor, eff_user, role = extract_actors_from_cpanel(user_f, tail + ' ' + req_str)
+                if not matches_user_filter(target_user, actor, eff_user):
+                    continue
+                if not matches_ip_filter(target_ip, ip_info, line_exact):
+                    continue
 
-                        is_success = bool(re.search(r'\b(?:SUCCESS|LOGIN|AUTHENTICATED)\b', line, re.I))
-                        is_fail = bool(re.search(r'\b(?:FAILED|FAILURE)\b', line, re.I))
+                # Precedencia estricta: FAILED/FAILURE/DEFERRED/DENIED antes que LOGIN/SUCCESS
+                tail_up = tail.upper()
+                is_fail = bool(re.search(r'\b(?:FAILED|FAILURE|DENIED|INVALID|DEFERRED)\b', tail_up))
+                is_success = (not is_fail) and bool(re.search(r'\b(?:SUCCESS|AUTHENTICATED|NEW\s+SESSION|LOGIN)\b', tail_up))
+                if not is_fail and not is_success:
+                    continue
 
-                        # Extraer IP y usuario
-                        m_ip = re.search(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', line)
-                        ip_found = m_ip.group(0) if m_ip else 'N/A'
+                mechs = classify_cpanel_auth_mechanism(service, req_str, tail)
+                mech_str = ','.join(mechs)
+                ip_lbl = format_ip_label(ip_info)
 
-                        m_u = re.search(r'\s-\s+(\S+)\s+"', line)
-                        u_found = m_u.group(1) if m_u else '(desconocido)'
+                m_sess = CPSESS_RE.search(line_exact)
+                if m_sess and is_success:
+                    sid = m_sess.group(1)
+                    session_map.setdefault(sid, {'actor': actor, 'effective': eff_user, 'role': role, 'mechs': set(), 'origins': set(), 'actions': 0})
+                    session_map[sid]['mechs'].update(mechs)
+                    session_map[sid]['origins'].add(ip_info['origin_ip'])
 
-                        ip_activity[ip_found] += 1
-                        if is_success:
-                            successful_panel_logins["%s (desde %s)" % (u_found, ip_found)] += 1
-                            if len(raw_panel_logins) < 10:
-                                raw_panel_logins.append(line.strip())
-                        elif is_fail:
-                            failed_panel_logins["%s (desde %s)" % (u_found, ip_found)] += 1
-                            if len(raw_panel_logins) < 10:
-                                raw_panel_logins.append(line.strip())
+                ip_origin_activity[ip_info['origin_ip']] += 1
+                ip_conn_activity[ip_info['connection_ip']] += 1
 
-            except (OSError, EOFError):
-                continue
+                actor_lbl = "%s -> %s (%s)" % (actor, eff_user, role) if actor != eff_user else "%s (%s)" % (eff_user, role)
+                key = "%s [%s] desde %s" % (actor_lbl, mech_str, ip_lbl)
+                if is_success:
+                    successful_panel_logins[key] += 1
+                else:
+                    failed_panel_logins[key] += 1
+
+                raw_login_events.append((dt_to_epoch(t_log) if t_log else 0, line_exact))
 
     elif server == 'directadmin':
         for path in panel_login_logs:
-            try:
-                opener = gzip.open if path.endswith('.gz') else open
-                with opener(path, 'rt', encoding='utf-8', errors='replace') as fh:
-                    for line in fh:
-                        m = DA_LOGIN_REGEX.search(line)
-                        if not m:
-                            continue
-                        date_str, ip_found, u_found, res = m.groups()
-                        # Formato 2026:11:02-16:04:03
-                        try:
-                            t_log = dt.datetime.strptime(date_str, '%Y:%m:%d-%H:%M:%S')
-                        except ValueError:
-                            continue
-                        if not (since <= t_log <= now):
-                            continue
+            files_read_login += 1
+            for raw_line in open_log_lines(path):
+                line_exact = raw_line.rstrip('\r\n')
+                m = DA_LOGIN_REGEX.match(line_exact)
+                if not m:
+                    continue
+                date_str, peer_ip, user_f, res, tail = m.groups()
+                try:
+                    t_log = dt.datetime.strptime(date_str, '%Y:%m:%d-%H:%M:%S')
+                except ValueError:
+                    continue
+                if not (since <= t_log <= now):
+                    continue
 
-                        if target_user and u_found.lower() != target_user.lower():
-                            continue
-                        if target_ip and ip_found != target_ip:
-                            continue
+                # En DirectAdmin "reseller|user" indica login_as / suplantación
+                if '|' in user_f:
+                    actor, eff_user = user_f.split('|', 1)
+                    role = 'reseller/admin (login_as)'
+                else:
+                    actor, eff_user, role = user_f, user_f, 'user'
 
-                        ip_activity[ip_found] += 1
-                        if 'success' in res.lower():
-                            successful_panel_logins["%s (desde %s)" % (u_found, ip_found)] += 1
-                        else:
-                            failed_panel_logins["%s (desde %s)" % (u_found, ip_found)] += 1
+                ip_info = extract_ip_chain(peer_ip, line_exact)
+                if not matches_user_filter(target_user, actor, eff_user):
+                    continue
+                if not matches_ip_filter(target_ip, ip_info, line_exact):
+                    continue
 
-                        if len(raw_panel_logins) < 10:
-                            raw_panel_logins.append(line.strip())
-            except (OSError, EOFError):
-                continue
+                ip_origin_activity[ip_info['origin_ip']] += 1
+                ip_conn_activity[ip_info['connection_ip']] += 1
+                actor_lbl = "%s -> %s (%s)" % (actor, eff_user, role) if actor != eff_user else eff_user
+                key = "%s desde %s" % (actor_lbl, format_ip_label(ip_info))
+                if 'success' in res.lower():
+                    successful_panel_logins[key] += 1
+                else:
+                    failed_panel_logins[key] += 1
 
-    # 2. Parsear Acciones Administrativas (access_log cPanel o system.log DA)
+                raw_login_events.append((dt_to_epoch(t_log), line_exact))
+
+    # 2. Parsear session_log (cPanel SSO, possessed, API, form, creación/cierre de sesiones)
     if server == 'cpanel':
-        for path in panel_access_logs:
-            try:
-                opener = gzip.open if path.endswith('.gz') else open
-                with opener(path, 'rt', encoding='utf-8', errors='replace') as fh:
-                    for line in fh:
-                        if target_user and target_user.lower() not in line.lower():
-                            continue
-                        if target_ip and target_ip not in line:
-                            continue
+        for path in panel_session_logs:
+            files_read_session += 1
+            for raw_line in open_log_lines(path):
+                line_exact = raw_line.rstrip('\r\n')
+                m = CPANEL_SESSION_REGEX.match(line_exact)
+                if not m:
+                    continue
+                date_str, service, peer_ip, body = m.groups()
+                t_log = parse_cpanel_date(date_str)
+                if t_log and not (since <= t_log <= now):
+                    continue
 
-                        # Detectar acciones sensibles: filemanager, email creation, passwd, terminal
-                        sensitive = bool(re.search(
-                            r'(?:fileman|upload|email|passwd|password|mysql|cron|terminal|backup|cpsess)',
-                            line, re.I
-                        ))
-                        if not sensitive and not target_user and not target_ip:
-                            continue
+                ip_info = extract_ip_chain(peer_ip, line_exact)
+                m_user = re.search(r'\b(?:user|account)=([a-zA-Z0-9._-]+)|\b(?:NEW|PURGE|EXPIRED|CREATE)\s+([a-zA-Z0-9._-]+):', body, re.I)
+                user_f = (m_user.group(1) or m_user.group(2)) if m_user else ''
+                actor, eff_user, role = extract_actors_from_cpanel(user_f, body)
 
-                        m_acc = CPANEL_ACCESS_REGEX.search(line)
-                        if m_acc:
-                            ip_client, user_acc, date_str, method, uri = m_acc.groups()[:5]
-                            t_acc = parse_cpanel_date(date_str)
-                            if t_acc and not (since <= t_acc <= now):
-                                continue
-
-                            # Detectar X-Forwarded-For
-                            fwd_ip = ''
-                            m_fwd = re.search(r'X-Forwarded-For:\s*([0-9a-fA-F:.]+)', line, re.I)
-                            if m_fwd:
-                                fwd_ip = m_fwd.group(1)
-                                ip_activity[fwd_ip] += 1
-
-                            actor_ip = fwd_ip or ip_client
-                            clean_uri = uri.split('?')[0]
-                            admin_actions["[%s] %s %s (%s)" % (user_acc, method, clean_uri, actor_ip)] += 1
-
-                            if len(raw_panel_actions) < 15:
-                                raw_panel_actions.append(line.strip())
-            except (OSError, EOFError):
-                continue
-
-    elif server == 'directadmin':
-        for path in panel_access_logs:
-            try:
-                opener = gzip.open if path.endswith('.gz') else open
-                with opener(path, 'rt', encoding='utf-8', errors='replace') as fh:
-                    for line in fh:
-                        if target_user and target_user.lower() not in line.lower():
-                            continue
-                        if target_ip and target_ip not in line:
-                            continue
-                        if re.search(r'(?:CMD_FILE_MANAGER|CMD_EMAIL|CMD_PASSWD|CMD_ACCOUNT)', line, re.I):
-                            admin_actions[line[:90].strip()] += 1
-                            if len(raw_panel_actions) < 15:
-                                raw_panel_actions.append(line.strip())
-            except (OSError, EOFError):
-                continue
-
-    # 3. Parsear SSH Logins (secure / auth.log)
-    for path in ssh_logs:
-        try:
-            opener = gzip.open if path.endswith('.gz') else open
-            with opener(path, 'rt', encoding='utf-8', errors='replace') as fh:
-                for line in fh:
-                    m_acc = SSH_ACCEPTED_REGEX.search(line)
-                    if m_acc:
-                        date_str, auth_type, u_ssh, ip_ssh = m_acc.groups()
-                        t_ssh = parse_syslog_date(date_str, now)
-                        if t_ssh and not (since <= t_ssh <= now):
-                            continue
-                        if target_user and u_ssh.lower() != target_user.lower():
-                            continue
-                        if target_ip and ip_ssh != target_ip:
-                            continue
-
-                        ip_activity[ip_ssh] += 1
-                        successful_ssh_logins["%s vía %s (desde %s)" % (u_ssh, auth_type, ip_ssh)] += 1
-                        if len(raw_ssh_logins) < 10:
-                            raw_ssh_logins.append(line.strip())
+                if target_user and not matches_user_filter(target_user, actor, eff_user):
+                    if not re.search(r'\b%s\b' % re.escape(target_user), line_exact, re.I):
                         continue
+                if not matches_ip_filter(target_ip, ip_info, line_exact):
+                    continue
 
-                    m_fail = SSH_FAILED_REGEX.search(line)
-                    if m_fail:
-                        date_str, u_ssh, ip_ssh = m_fail.groups()
-                        t_ssh = parse_syslog_date(date_str, now)
-                        if t_ssh and not (since <= t_ssh <= now):
-                            continue
-                        if target_user and u_ssh.lower() != target_user.lower():
-                            continue
-                        if target_ip and ip_ssh != target_ip:
-                            continue
+                mechs = classify_cpanel_auth_mechanism(service, '', body)
+                m_sess = CPSESS_RE.search(line_exact)
+                if m_sess:
+                    sid = m_sess.group(1)
+                    session_map.setdefault(sid, {'actor': actor, 'effective': eff_user, 'role': role, 'mechs': set(), 'origins': set(), 'actions': 0})
+                    if actor != eff_user and session_map[sid]['effective'] == eff_user:
+                        session_map[sid].update(actor=actor, role=role)
+                    session_map[sid]['mechs'].update(mechs)
+                    session_map[sid]['origins'].add(ip_info['origin_ip'])
 
-                        ip_activity[ip_ssh] += 1
-                        failed_ssh_logins["%s (desde %s)" % (u_ssh, ip_ssh)] += 1
-                        if len(raw_ssh_logins) < 10:
-                            raw_ssh_logins.append(line.strip())
+                ip_origin_activity[ip_info['origin_ip']] += 1
+                ip_conn_activity[ip_info['connection_ip']] += 1
+                actor_lbl = "%s -> %s (%s)" % (actor, eff_user, role) if actor != eff_user else "%s (%s)" % (eff_user, role)
+                sso_and_session_events["%s [%s] desde %s" % (actor_lbl, ','.join(mechs), format_ip_label(ip_info))] += 1
+                raw_session_events.append((dt_to_epoch(t_log) if t_log else 0, line_exact))
 
-        except (OSError, EOFError):
-            continue
+    # 3. Parsear access_log (cPanel) o system.log/security.log (DirectAdmin)
+    if server == 'cpanel':
+        for path in panel_access_logs:
+            files_read_access += 1
+            for raw_line in open_log_lines(path):
+                line_exact = raw_line.rstrip('\r\n')
+                m_acc = CPANEL_ACCESS_REGEX.match(line_exact)
+                if not m_acc:
+                    continue
+                peer_ip, user_acc, date_str, method, uri, status_str, _, rest = m_acc.groups()
+                t_acc = parse_cpanel_date(date_str)
+                if t_acc and not (since <= t_acc <= now):
+                    continue
 
-    # Capturar sesiones activas actuales (w / last)
+                status_code = int(status_str)
+                ip_info = extract_ip_chain(peer_ip, line_exact)
+                actor, eff_user, role = extract_actors_from_cpanel(user_acc, uri + ' ' + rest)
+                m_sess = CPSESS_RE.search(uri)
+                sid = m_sess.group(1) if m_sess else None
+                session = session_map.get(sid)
+                if session and session['effective'].lower() != eff_user.lower():
+                    session = None
+                if session and actor == eff_user:
+                    actor, role = session['actor'], session['role']
+                if not matches_user_filter(target_user, actor, eff_user):
+                    continue
+                if not matches_ip_filter(target_ip, ip_info, line_exact):
+                    continue
+
+                mechs = classify_cpanel_auth_mechanism('', uri, rest)
+                if session:
+                    session['mechs'].update(mechs)
+                    session['origins'].add(ip_info['origin_ip'])
+                    session['actions'] += 1
+                elif sid:
+                    unknown_sessions.add(sid)
+
+                sensitive = bool(re.search(
+                    r'(?:fileman|upload|email|passwd|password|mysql|cron|terminal|backup|create_user_session|sso|path=form|login|api)',
+                    uri + ' ' + rest, re.I
+                ))
+                if not sensitive and not target_user and not target_ip:
+                    continue
+
+                ip_origin_activity[ip_info['origin_ip']] += 1
+                ip_conn_activity[ip_info['connection_ip']] += 1
+
+                clean_uri = redact_sensitive(uri.split('?')[0])
+                lbl = "[%s] %s %s (%d) [%s] (%s)" % (
+                    eff_user, method, clean_uri, status_code, ','.join(mechs), format_ip_label(ip_info)
+                )
+                if 200 <= status_code < 400:
+                    admin_actions[lbl] += 1
+                else:
+                    denied_actions[lbl] += 1
+
+                raw_access_events.append((dt_to_epoch(t_acc) if t_acc else 0, line_exact))
+
+    elif server == 'directadmin':
+        for path in panel_access_logs:
+            files_read_access += 1
+            for raw_line in open_log_lines(path):
+                line_exact = raw_line.rstrip('\r\n')
+                m_da = DA_SYSTEM_DATE_REGEX.match(line_exact)
+                if not m_da:
+                    continue
+                date_str, body = m_da.groups()
+                try:
+                    t_acc = dt.datetime.strptime(date_str, '%Y:%m:%d-%H:%M:%S')
+                except ValueError:
+                    continue
+                if not (since <= t_acc <= now):
+                    continue
+
+                m_ip = re.search(r'\bip=([^\s]+)', body)
+                ip_info = extract_ip_chain(m_ip.group(1) if m_ip else '', line_exact)
+                m_u = re.search(r'\buser=([^\s]+)', body)
+                u_acc = m_u.group(1) if m_u else ''
+
+                if target_user and u_acc.lower() != target_user.lower() and not re.search(r'\b%s\b' % re.escape(target_user), body, re.I):
+                    continue
+                if not matches_ip_filter(target_ip, ip_info, line_exact):
+                    continue
+
+                if re.search(r'(?:CMD_FILE_MANAGER|CMD_EMAIL|CMD_PASSWD|CMD_ACCOUNT|CMD_LOGIN_KEYS|login_as|API)', body, re.I):
+                    admin_actions[redact_sensitive(body[:100])] += 1
+                    raw_access_events.append((dt_to_epoch(t_acc), line_exact))
+
+    # 4. Parsear SSH Logins (secure / auth.log, syslog e ISO)
+    for path in ssh_logs:
+        files_read_ssh += 1
+        for raw_line in open_log_lines(path):
+            line_exact = raw_line.rstrip('\r\n')
+            m_line = SSH_SYSLOG_RE.match(line_exact)
+            t_ssh = None
+            msg = None
+            if m_line:
+                t_ssh = parse_syslog_date(m_line.group(1), now)
+                msg = m_line.group(2)
+            else:
+                m_iso = SSH_ISO_RE.match(line_exact)
+                if m_iso:
+                    t_ssh = parse_cpanel_date(m_iso.group(1))
+                    msg = m_iso.group(2)
+
+            if not msg:
+                continue
+            if t_ssh and not (since <= t_ssh <= now):
+                continue
+
+            m_acc = SSH_ACCEPTED_MSG_RE.match(msg)
+            if m_acc:
+                auth_type, u_ssh, peer_ip = m_acc.groups()
+                ip_info = extract_ip_chain(peer_ip, '')
+                if target_user and u_ssh.lower() != target_user.lower():
+                    continue
+                if not matches_ip_filter(target_ip, ip_info, line_exact):
+                    continue
+                ip_origin_activity[ip_info['origin_ip']] += 1
+                successful_ssh_logins["%s vía %s (desde %s)" % (u_ssh, auth_type, ip_info['origin_ip'])] += 1
+                raw_ssh_events.append((dt_to_epoch(t_ssh) if t_ssh else 0, line_exact))
+                continue
+
+            m_fail = SSH_FAILED_MSG_RE.match(msg) or SSH_INVALID_USER_RE.match(msg)
+            if m_fail:
+                u_ssh, peer_ip = m_fail.groups()
+                ip_info = extract_ip_chain(peer_ip, '')
+                if target_user and u_ssh.lower() != target_user.lower():
+                    continue
+                if not matches_ip_filter(target_ip, ip_info, line_exact):
+                    continue
+                ip_origin_activity[ip_info['origin_ip']] += 1
+                failed_ssh_logins["%s (desde %s)" % (u_ssh, ip_info['origin_ip'])] += 1
+                raw_ssh_events.append((dt_to_epoch(t_ssh) if t_ssh else 0, line_exact))
+
+    # Ordenar evidencia cronológicamente
+    raw_login_events.sort(key=lambda x: x[0])
+    raw_session_events.sort(key=lambda x: x[0])
+    raw_access_events.sort(key=lambda x: x[0])
+    raw_ssh_events.sort(key=lambda x: x[0])
+
+    # Sesiones activas (w -h)
     current_sessions = []
-    try:
-        w_proc = subprocess.run(['w', '-h'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
-        if w_proc.returncode == 0:
-            current_sessions = [l.strip() for l in w_proc.stdout.splitlines() if l.strip()]
-    except Exception:
-        pass
+    rc_w, out_w, _ = run_cmd(['w', '-h'], timeout_sec=5)
+    if rc_w == 0 and out_w:
+        for l in out_w.splitlines():
+            if not l.strip():
+                continue
+            if target_user and not re.search(r'(?:^|\s)%s(?:\s|$)' % re.escape(target_user), l, re.I):
+                continue
+            if target_ip and target_ip not in l:
+                continue
+            current_sessions.append(l)
 
-    # Construir Reporte
+    # Construir Reporte Estandarizado para IRIS SOC Abuse Sync
     out = []
     out.append("=" * 80)
-    out.append("04. ACCOUNT ACCESS INVESTIGATOR — REPORTE DE AUDITORÍA DE ACCESOS")
-    out.append("=" * 80)
-    out.append("Servidor: %s" % server.upper())
-    if target_user:
-        out.append("Filtro de usuario objetivo: %s" % target_user)
-    if target_ip:
-        out.append("Filtro de IP objetivo: %s" % target_ip)
-    out.append("Período analizado: %s a %s" % (since.strftime('%Y-%m-%d %H:%M:%S'), now.strftime('%Y-%m-%d %H:%M:%S')))
-    out.append("Logs de Panel auditados: %d | Logs de SSH auditados: %d" % (
-        len(panel_login_logs) + len(panel_access_logs), len(ssh_logs)
+    out.append("FUENTE / HERRAMIENTA: 04. Account Access Investigator (%s)" % server.upper())
+    out.append("TÍTULO / RESUMEN: Auditoría de accesos, SSO, sesiones y autenticación (%s a %s)" % (
+        since.strftime('%Y-%m-%d %H:%M:%S'), now.strftime('%Y-%m-%d %H:%M:%S')
     ))
-    out.append("-" * 80)
-    out.append("RESUMEN DE SESIONES:")
-    out.append("  Logins Exitosos a Panel (cPanel/WHM/DA):  %d" % sum(successful_panel_logins.values()))
-    out.append("  Logins Fallidos a Panel:                 %d" % sum(failed_panel_logins.values()))
-    out.append("  Logins Exitosos SSH:                     %d" % sum(successful_ssh_logins.values()))
-    out.append("  Logins Fallidos SSH:                     %d" % sum(failed_ssh_logins.values()))
-    out.append("  Acciones administrativas registradas:    %d" % sum(admin_actions.values()))
     out.append("=" * 80)
+    if target_user:
+        out.append("Filtro usuario objetivo: %s" % target_user)
+    if target_ip:
+        out.append("Filtro IP objetivo: %s" % target_ip)
+    out.append("Archivos leídos -> login: %d | session: %d | access/system: %d | ssh: %d" % (
+        files_read_login, files_read_session, files_read_access, files_read_ssh
+    ))
 
-    def print_section(title, counter, unit='accesos'):
+    out.append("\nHALLAZGOS PRINCIPALES:")
+    out.append("  Logins Exitosos a Panel:              %d" % sum(successful_panel_logins.values()))
+    out.append("  Logins Fallidos a Panel:              %d" % sum(failed_panel_logins.values()))
+    out.append("  Eventos SSO / Session Log:            %d" % sum(sso_and_session_events.values()))
+    out.append("  Sesiones Correlacionadas (cpsess):    %d" % len(session_map))
+    out.append("  Sesiones sin origen determinado:      %d" % len(unknown_sessions))
+    out.append("  Acciones Panel Permitidas (2xx/3xx):  %d" % sum(admin_actions.values()))
+    out.append("  Acciones Panel Denegadas (4xx/5xx):   %d" % sum(denied_actions.values()))
+    out.append("  Logins Exitosos SSH:                  %d" % sum(successful_ssh_logins.values()))
+    out.append("  Intentos Fallidos SSH:                %d" % sum(failed_ssh_logins.values()))
+
+    def add_counter_block(title, counter, unit='eventos', limit=20):
         out.append("\n" + title)
         out.append("-" * len(title))
         if not counter:
             out.append("Sin registros.")
             return
-        for k, v in counter.most_common(20):
+        for k, v in counter.most_common(limit):
             out.append("{0:>8} {1} {2}".format(v, unit, k))
 
-    print_section("LOGINS EXITOSOS A PANEL (cPanel / WHM / DirectAdmin)", successful_panel_logins)
-    print_section("LOGINS FALLIDOS A PANEL", failed_panel_logins, unit='fallos')
-    print_section("LOGINS EXITOSOS SSH", successful_ssh_logins)
-    print_section("INTENTOS FALLIDOS SSH", failed_ssh_logins, unit='intentos')
-    print_section("ACCIONES ADMINISTRATIVAS Y PETICIONES AL PANEL", admin_actions, unit='acciones')
-    print_section("TOP IPs REGISTRADAS EN ACCESOS", ip_activity, unit='eventos')
+    out.append("\n" + "=" * 80)
+    out.append("DETALLES FORENSES Y CORRELACIÓN")
+    out.append("=" * 80)
+    add_counter_block("LOGINS EXITOSOS A PANEL", successful_panel_logins, 'accesos')
+    add_counter_block("LOGINS FALLIDOS A PANEL", failed_panel_logins, 'fallos')
+    add_counter_block("ORIGEN DE SESIONES / SSO / SUPLANTACIÓN (session_log)", sso_and_session_events, 'eventos')
+    add_counter_block("ACCIONES ADMINISTRATIVAS PERMITIDAS (2xx/3xx)", admin_actions, 'acciones')
+    add_counter_block("ACCIONES DENEGADAS / ERRORES (4xx/5xx)", denied_actions, 'denegadas')
+    add_counter_block("LOGINS EXITOSOS SSH", successful_ssh_logins, 'accesos')
+    add_counter_block("INTENTOS FALLIDOS SSH", failed_ssh_logins, 'intentos')
+    add_counter_block("TOP IPs DE ORIGEN VERIFICADAS / CONEXIÓN", ip_origin_activity, 'eventos')
+
+    if session_map:
+        out.append("\nCORRELACIÓN DE SESIONES (actor vs cuenta efectiva)")
+        out.append("-" * 50)
+        for sid, info in list(session_map.items())[:15]:
+            out.append("  [cpsess_redacted] actor=%s | cuenta=%s | rol=%s | origen=%s | vía=%s | acciones=%d" % (
+                info['actor'], info['effective'], info['role'],
+                ','.join(sorted(info['origins'])), ','.join(sorted(info['mechs'])), info['actions']
+            ))
 
     if current_sessions:
-        out.append("\n" + "=" * 80)
-        out.append("SESIONES ACTIVAS EN ESTE MOMENTO (comando 'w'):")
-        out.append("-" * 80)
+        out.append("\nSESIONES ACTIVAS EN EL SISTEMA (w -h):")
         for s in current_sessions:
-            out.append("  " + s)
+            out.append("  " + redact_sensitive(s))
 
-    # ==============================================================================
-    # SECCIÓN DE EVIDENCIA PARA IRIS (LÍNEAS CRUDAS DE LOG)
-    # ==============================================================================
+    # Notas independientes por fuente para bitácora IRIS SOC Abuse Sync (logs crudos exactos, sin numeración)
     out.append("\n" + "=" * 80)
-    out.append("EVIDENCIA PARA IRIS (LÍNEAS CRUDAS DE LOGIN Y PANEL ACCESS)")
-    out.append("Copiar y pegar las siguientes secciones directamente en el caso de IRIS:")
+    out.append("NOTAS INDEPENDIENTES PARA BITÁCORA IRIS SOC ABUSE SYNC (LOGS CRUDOS EXACTOS)")
+    out.append("Nota: Cada bloque corresponde a una fuente independiente; los tokens/cpsess fueron redactados.")
     out.append("=" * 80)
 
-    # 1. Logins Panel
-    out.append("\n--- [EVIDENCIA 1/3] REGISTROS DE LOGIN DE PANEL (login_log) ---")
-    if raw_panel_logins:
-        for idx, l in enumerate(raw_panel_logins[:8], 1):
-            out.append("[%02d] %s" % (idx, l))
-    else:
-        out.append("(Sin registros de login_log para los filtros indicados)")
+    def emit_iris_note(source_name, summary_title, findings_text, raw_items, max_items):
+        out.append("\n--- [NOTA IRIS] Fuente: %s ---" % source_name)
+        out.append("Título / Resumen: %s" % summary_title)
+        out.append("Hallazgos: %s" % findings_text)
+        out.append("Evidencia cruda:")
+        if not raw_items:
+            out.append("(Sin registros para los filtros aplicados)")
+            return
+        for _, raw_line in raw_items[-max_items:]:
+            out.append(redact_sensitive(raw_line))
 
-    # 2. Acciones Administrativas con X-Forwarded-For
-    out.append("\n--- [EVIDENCIA 2/3] ACCIONES ADMINISTRATIVAS CON X-FORWARDED-FOR (access_log) ---")
-    if raw_panel_actions:
-        for idx, l in enumerate(raw_panel_actions[:10], 1):
-            out.append("[%02d] %s" % (idx, l))
-    else:
-        out.append("(Sin registros de acciones administrativas en access_log)")
-
-    # 3. Logins SSH
-    out.append("\n--- [EVIDENCIA 3/3] REGISTROS DE ACCESO SSH (secure / auth.log) ---")
-    if raw_ssh_logins:
-        for idx, l in enumerate(raw_ssh_logins[:8], 1):
-            out.append("[%02d] %s" % (idx, l))
-    else:
-        out.append("(Sin registros SSH relevantes)")
+    emit_iris_note(
+        "Panel Login Log (%s)" % ('login_log' if server == 'cpanel' else 'DA login.log'),
+        "Autenticaciones a panel%s" % (" para %s" % target_user if target_user else ""),
+        "Exitosos=%d | Fallidos=%d" % (sum(successful_panel_logins.values()), sum(failed_panel_logins.values())),
+        raw_login_events,
+        10
+    )
+    emit_iris_note(
+        "Panel Session Log (cPanel session_log)" if server == 'cpanel' else "Panel Session Tracking",
+        "Creación de sesiones SSO / Form / API / Possessed",
+        "Eventos de sesión=%d | Sesiones correlacionadas=%d" % (sum(sso_and_session_events.values()), len(session_map)),
+        raw_session_events,
+        10
+    )
+    emit_iris_note(
+        "Panel Access Log (%s)" % ('access_log' if server == 'cpanel' else 'DA system.log/security.log'),
+        "Actividad administrativa y peticiones HTTP al panel",
+        "Permitidas (2xx/3xx)=%d | Denegadas (4xx/5xx)=%d" % (sum(admin_actions.values()), sum(denied_actions.values())),
+        raw_access_events,
+        15
+    )
+    emit_iris_note(
+        "SSH Daemon (secure / auth.log)",
+        "Accesos e intentos fallidos SSH",
+        "Exitosos=%d | Fallidos=%d" % (sum(successful_ssh_logins.values()), sum(failed_ssh_logins.values())),
+        raw_ssh_events,
+        10
+    )
 
     out.append("\n" + "=" * 80)
     out.append("FIN DEL REPORTE")
@@ -494,16 +973,15 @@ def main():
 
     if args.output:
         try:
-            with open(args.output, 'w', encoding='utf-8') as fh:
+            with io.open(args.output, 'w', encoding='utf-8') as fh:
                 fh.write(result_text)
-            print("[+] Reporte de accesos de cuenta guardado en: %s" % args.output)
-        except OSError as e:
+            print("[+] Reporte guardado en: %s" % args.output)
+        except (OSError, IOError) as e:
             print("[!] Error al guardar archivo: %s" % e, file=sys.stderr)
-            print(result_text)
+            print(result_text.encode('utf-8') if sys.version_info[0] == 2 else result_text)
     else:
-        print(result_text)
+        print(result_text.encode('utf-8') if sys.version_info[0] == 2 else result_text)
 
 
 if __name__ == '__main__':
     main()
-

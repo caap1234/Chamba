@@ -16,6 +16,8 @@ actividad antes y después de una hora de modificación o compromiso.
 Incluye sección de evidencia con líneas completas de logs listas para Iris.
 """
 
+from __future__ import print_function, absolute_import, division
+
 import argparse
 import collections
 import datetime as dt
@@ -26,16 +28,256 @@ import os
 import re
 import sys
 
-# Patrones comunes de peticiones en logs Apache/Nginx (Combined Log Format)
-# 127.0.0.1 - - [10/Oct/2026:13:55:36 -0700] "GET /apache_pb.gif HTTP/1.0" 200 2326 "http://..." "Mozilla/..."
-LOG_PATTERN = re.compile(
-    r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"([A-Z]+)\s+([^"\s]+)(?:\s+HTTP/[0-9.]+)?(?:.*)?"\s+(\d{3})\s+(\S+)(?:\s+"([^"]*)"\s+"([^"]*)")?'
+import bz2
+import socket
+import subprocess
+import time
+import zlib
+
+# Estas utilidades se mantienen en cada script para permitir su ejecución independiente.
+try:
+    input = raw_input
+    text_type = unicode
+except NameError:
+    text_type = str
+
+try:
+    import lzma
+except ImportError:
+    lzma = None
+
+LOG_READ_ERRORS = (IOError, OSError, EOFError, ValueError, zlib.error)
+ROTATION = re.compile(r'(?:\.\d+|[-.]\d{8}|-\d{4}-\d\d-\d\d)?(?:\.gz|\.bz2|\.xz)?\Z')
+XFF = re.compile(r'(?i)(?:^|\s)"?X-Forwarded-For\s*[:=]\s*"?([^"]*)')
+
+
+def as_text(value):
+    return value.decode('utf-8', 'replace') if isinstance(value, bytes) else value
+
+
+SENSITIVE_FILENAME = re.compile(
+    r'(?i)(?:^\.env(?:\.|$)|secret|credential|password|(?:^|[._-])(?:api[-_]?key|private[-_]?key)'
+    r'(?:[._-]|$)|\.(?:pem|key|p12|pfx)$|^wp-config\.php$|^id_(?:rsa|dsa|ecdsa|ed25519)$)'
 )
 
-MONTHS = {
-    'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
-    'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12
-}
+
+def sensitive_file(path, real):
+    return any(SENSITIVE_FILENAME.search(os.path.basename(name)) for name in (path, real))
+
+
+def unique_files(paths):
+    seen = set()
+    for path in sorted(paths):
+        real = os.path.realpath(path)
+        if real not in seen and os.path.isfile(path) and not sensitive_file(path, real):
+            seen.add(real)
+            yield path
+
+
+def rotated_files(stems):
+    paths = []
+    for stem in stems:
+        paths.extend(path for path in glob.glob(glob_escape(stem) + '*')
+                     if ROTATION.match(path[len(stem):]))
+    return list(unique_files(paths))
+
+
+def glob_escape(path):
+    return re.sub(r'([*?\[])', r'[\1]', path)
+
+
+def log_lines(path):
+    # Python 2.7 no incluye lzma. El descompresor del sistema se invoca sin shell.
+    suffix = os.path.splitext(path)[1]
+    if suffix not in ('.gz', '.bz2', '.xz'):
+        suffix = os.path.splitext(os.path.realpath(path))[1]
+    process = None
+    if suffix == '.xz' and lzma is None:
+        process = subprocess.Popen(['xz', '-dc', '--', path], stdout=subprocess.PIPE)
+        stream = process.stdout
+    else:
+        opener = {'.gz': gzip.open, '.bz2': bz2.BZ2File,
+                  '.xz': lzma.open if lzma else None}.get(suffix, open)
+        stream = opener(path, 'rb')
+    try:
+        for raw in stream:
+            line = as_text(raw)
+            if line.endswith('\n'):
+                line = line[:-1]
+                if line.endswith('\r'):
+                    line = line[:-1]
+            yield line
+    finally:
+        stream.close()
+        if process is not None:
+            if process.wait():
+                raise IOError('xz no pudo descomprimir el archivo')
+
+
+def normalize_ip(value):
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            address = value.encode('ascii') if sys.version_info[0] == 2 else value
+            packed = socket.inet_pton(family, address)
+            if family == socket.AF_INET6 and packed.startswith(b'\x00' * 10 + b'\xff\xff'):
+                return socket.inet_ntop(socket.AF_INET, packed[12:])
+            return socket.inet_ntop(family, packed)
+        except (ValueError, TypeError, OSError, socket.error):
+            pass
+    return None
+
+
+def trusted_peer(ip, trusted_proxies):
+    if ip in trusted_proxies or ip == '::1':
+        return True
+    if ':' in ip:
+        return ip.startswith(('fc', 'fd'))
+    first, second = [int(part) for part in ip.split('.')[:2]]
+    return first in (10, 127) or (first == 172 and 16 <= second <= 31) or (first == 192 and second == 168)
+
+
+def add_trusted_proxy_option(parser):
+    parser.add_argument('--trusted-proxy', action='append', default=[], metavar='IP',
+                        help='IP de proxy confiable. Opción repetible.')
+
+
+def get_trusted_proxies(parser, args):
+    proxies = set(normalize_ip(ip) for ip in args.trusted_proxy)
+    if None in proxies:
+        parser.error('--trusted-proxy requiere una dirección IPv4 o IPv6 válida')
+    return proxies
+
+
+def connection_info(peer, forwarded, trusted_proxies):
+    connection_ip = normalize_ip(peer)
+    match = XFF.search(forwarded)
+    if match:
+        values = match.group(1).strip().split(',')
+    else:
+        # Algunos formatos Combined añaden el valor de XFF directamente.
+        tail = forwarded.strip('"').strip()
+        first = tail.split(',', 1)[0].strip()
+        values = tail.split(',') if normalize_ip(first) else []
+    chain = [normalize_ip(value.strip()) for value in values]
+    if not connection_ip:
+        return None, (), None
+    if not chain or not all(chain):
+        return connection_ip, (), connection_ip if not values else None
+    if not trusted_peer(connection_ip, trusted_proxies):
+        return connection_ip, (), None
+    # Recorre desde la conexión; los valores a la izquierda del primer salto
+    # no confiable pudieron haber sido suministrados por ese mismo salto.
+    index = len(chain) - 1
+    while index > 0 and trusted_peer(chain[index], trusted_proxies):
+        index -= 1
+    return connection_ip, tuple(chain[index + 1:] + [connection_ip]), chain[index]
+
+
+SECRET_ASSIGNMENT = re.compile(
+    r"""(?ix)(?P<key>(?<![\w-])["']?(?:[\w-]*(?:password|passwd|secret|token|api[-_]?key)|pass|pwd|"""
+    r"""session[-_]?id|session|cpsess|authorization|cookie|set-cookie)["']?\s*(?:=|:)\s*)"""
+    r"""(?P<value>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|<[^>]*>|(?:Bearer|Basic)\s+[^\s,;"']+|[^\s&,;"'<>]+)"""
+)
+
+
+def redact(value):
+    value = re.sub(r'(?i)\bcpsess[0-9]+\b', 'cpsess[REDACTADO]', as_text(value))
+    value = re.sub(r'(?i)(\b(?:set-cookie|cookie)\s*:\s*)[^"\r\n]+', r'\1[REDACTADO]', value)
+    value = re.sub(r'(?i)(://[^\s/@:]+:)[^\s/@]+(@)', r'\1[REDACTADO]\2', value)
+
+    def mask(match):
+        secret = match.group('value')
+        delimiters = secret[0] + secret[-1] if secret[0] in ('"', "'", '<') else ''
+        return (match.group('key') + delimiters[:1] + '[REDACTADO]' + delimiters[1:])
+    value = SECRET_ASSIGNMENT.sub(mask, value)
+    return re.sub(r"""(?i)(--(?:password|passwd|token|secret|api-key)\s+)(?:"[^"]*"|'[^']*'|[^\s;]+)""",
+                  r'\1[REDACTADO]', value)
+
+
+def write_report(lines, output):
+    report = u'\n'.join(redact(line) for line in lines) + u'\n'
+    if output:
+        try:
+            with io.open(output, 'w', encoding='utf-8', newline='') as stream:
+                stream.write(report)
+            return
+        except (IOError, OSError) as exc:
+            read_warning(output, exc)
+    if hasattr(sys.stdout, 'buffer'):
+        sys.stdout.flush()
+        sys.stdout.buffer.write(report.encode('utf-8'))
+    elif sys.version_info[0] == 2:
+        sys.stdout.write(report.encode('utf-8'))
+    else:
+        sys.stdout.write(report)
+
+
+def read_warning(path, exc):
+    message = redact(u'No se pudo leer %s: %s\n' % (as_text(path), as_text(str(exc))))
+    sys.stderr.write(message.encode('utf-8') if sys.version_info[0] == 2 else message)
+
+
+CLF_QUOTED = r'"((?:\\.|[^"\\])*)"'
+LOG_PATTERN = re.compile(
+    r'^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+' + CLF_QUOTED
+    + r'\s+(\d{3})\s+(?:\d+|-)(?:\s+' + CLF_QUOTED + r'\s+' + CLF_QUOTED + r')?(.*)$'
+)
+CLF_DATE = re.compile(r'^(\d{1,2})/([A-Za-z]{3}|\d{2})/(\d{4}):(\d\d:\d\d:\d\d) ([+-])(\d\d):?(\d\d)$')
+MONTHS = dict((month, index) for index, month in enumerate(
+    'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(), 1))
+
+
+def parse_clf_date(value):
+    match = CLF_DATE.match(value)
+    if not match:
+        return None
+    day, month, year, clock, sign, hours, minutes = match.groups()
+    month_number = int(month) if month.isdigit() else MONTHS.get(month.title())
+    if not month_number or int(hours) > 23 or int(minutes) > 59:
+        return None
+    try:
+        wall_time = dt.datetime.strptime('%s-%02d-%s %s' % (year, month_number, day, clock),
+                                        '%Y-%m-%d %H:%M:%S')
+        offset = dt.timedelta(hours=int(hours), minutes=int(minutes))
+        return wall_time - offset if sign == '+' else wall_time + offset
+    except (ValueError, OverflowError):
+        return None
+
+
+def parse_access(line, proxies):
+    match = LOG_PATTERN.match(line)
+    if not match:
+        return None
+    peer, user, date, request, status, referer, agent, suffix = match.groups()
+    timestamp = parse_clf_date(date)
+    if timestamp is None:
+        return None
+    parts = request.split()
+    if len(parts) not in (2, 3) or (len(parts) == 3 and not re.match(r'^HTTP/\d+(?:\.\d+)?$', parts[2])):
+        return None
+    method, uri = parts[:2]
+    connection = connection_info(peer, suffix.strip(), proxies)
+    if not connection[0]:
+        return None
+    return timestamp, user, method, uri, status, agent, connection
+
+
+def request_path(uri):
+    if uri.startswith(('http://', 'https://')):
+        # Evita que una autoridad malformada aborte el análisis del archivo.
+        uri = re.sub(r'^https?://[^/?#]*', '', uri)
+    return uri.split('?', 1)[0].split('#', 1)[0]
+
+
+def local_to_utc(value):
+    return dt.datetime.utcfromtimestamp(time.mktime(value.timetuple()))
+
+
+def connection_label(connection):
+    peer, proxies, origin = connection
+    return 'connection_ip=%s proxy_ips=%s origin_ip=%s' % (
+        peer, ','.join(proxies) or '-', origin or 'no verificable')
+
 
 SUSPICIOUS_NAMES = [
     'wso', 'c99', 'r57', 'b374k', 'alfa', 'shell', 'uploader', 'up.php', 'mini.php',
@@ -79,70 +321,29 @@ def prompt_server_type():
         print("[!] Opción inválida. Intenta nuevamente.")
 
 
-def parse_clf_date(date_str):
-    """Parsea fecha en formato Common Log Format: 10/Oct/2026:13:55:36 -0700"""
-    try:
-        core = date_str.split(' ')[0]
-        day, month_str, rest = core.split('/', 2)
-        year, time_str = rest.split(':', 1)
-        month = MONTHS.get(month_str.capitalize(), 1)
-        return dt.datetime.strptime(
-            '%04d-%02d-%02d %s' % (int(year), month, int(day), time_str),
-            '%Y-%m-%d %H:%M:%S'
-        )
-    except Exception:
-        return None
-
-
 def get_domlog_files(server, domain=None, custom_path=None):
     """Obtiene la lista de archivos de log según el servidor y dominio."""
     if custom_path:
-        files = glob.glob(custom_path + '*')
-        return sorted([f for f in files if os.path.isfile(f)])
+        if glob.has_magic(custom_path) and not os.path.isfile(custom_path):
+            return list(unique_files(glob.glob(custom_path)))
+        return rotated_files([custom_path])
 
-    targets = []
+    if server == 'generic':
+        return rotated_files(['/var/log/apache2/access.log', '/var/log/httpd/access_log',
+                              '/var/log/nginx/access.log'])
     if server == 'cpanel':
-        bases = [
-            '/etc/apache2/logs/domlogs',
-            '/usr/local/apache/domlogs',
-            '/var/log/nginx/domains'
-        ]
-        for base in bases:
-            if not os.path.isdir(base):
-                continue
-            if domain:
-                pattern = os.path.join(base, domain + '*')
-                targets.extend(glob.glob(pattern))
-                # También subcarpetas de usuario en domlogs
-                pattern_sub = os.path.join(base, '*', domain + '*')
-                targets.extend(glob.glob(pattern_sub))
-            else:
-                targets.extend(glob.glob(os.path.join(base, '*')))
-
-    elif server == 'directadmin':
+        bases = ['/etc/apache2/logs/domlogs', '/usr/local/apache/domlogs', '/var/log/nginx/domains']
+        bases += [path for base in bases[:2] for path in glob.glob(os.path.join(base, '*'))
+                  if os.path.isdir(path)]
+    else:
         bases = ['/var/log/httpd/domains', '/var/log/nginx/domains']
-        for base in bases:
-            if not os.path.isdir(base):
-                continue
-            if domain:
-                targets.extend(glob.glob(os.path.join(base, domain + '*')))
-            else:
-                targets.extend(glob.glob(os.path.join(base, '*')))
-
-    else:  # generic
-        generic_logs = [
-            '/var/log/apache2/access.log*',
-            '/var/log/httpd/access_log*',
-            '/var/log/nginx/access.log*'
-        ]
-        for g in generic_logs:
-            targets.extend(glob.glob(g))
-
-    valid = set()
-    for f in targets:
-        if os.path.isfile(f) and not f.endswith('.bytes') and not f.endswith('.offset'):
-            valid.add(f)
-    return sorted(valid, key=lambda x: (os.path.getmtime(x) if os.path.exists(x) else 0, x))
+    if domain:
+        return rotated_files([os.path.join(base, domain + suffix) for base in bases
+                              for suffix in ('', '-ssl_log', '.log', '.ssl.log')])
+    return list(unique_files(
+        path for base in bases for path in glob.glob(glob_escape(base) + '/*')
+        if not re.search(r'\.(?:bytes|offset|error\.log)(?:[.-]|$)', os.path.basename(path))
+    ))
 
 
 def is_suspicious_uri(uri):
@@ -159,11 +360,6 @@ def is_suspicious_uri(uri):
 
 
 def main():
-    if (getattr(sys.stdout, 'encoding', None) or '').lower() != 'utf-8' and hasattr(sys.stdout, 'buffer'):
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-    if (getattr(sys.stderr, 'encoding', None) or '').lower() != 'utf-8' and hasattr(sys.stderr, 'buffer'):
-        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-
     epilog = (
         "Ejemplos de ejecución directa en terminal (One-liner):\n"
         "  python3 <(wget -qO- https://raw.githubusercontent.com/caap1234/Chamba/main/investigators/02_web_access_investigator.py) --domain cliente.com --file wso.php\n"
@@ -203,7 +399,9 @@ def main():
         else:
             sys.argv.append('--interactive')
 
+    add_trusted_proxy_option(parser)
     args = parser.parse_args()
+    proxies = get_trusted_proxies(parser, args)
 
     # Selección de servidor
     server = args.server
@@ -221,12 +419,12 @@ def main():
             domain = domain_input
 
     # Ventana temporal
-    now = dt.datetime.now()
+    now = dt.datetime.utcnow()
     ref_time = None
     window_delta = dt.timedelta(minutes=args.window_minutes)
     if args.time:
         try:
-            ref_time = dt.datetime.strptime(args.time, '%Y-%m-%d %H:%M:%S')
+            ref_time = local_to_utc(dt.datetime.strptime(args.time, '%Y-%m-%d %H:%M:%S'))
             time_start = ref_time - window_delta
             time_end = ref_time + window_delta
         except ValueError:
@@ -236,9 +434,15 @@ def main():
         time_end = now
         time_start = now - dt.timedelta(days=args.days)
 
-    target_file = args.file.lower().strip() if args.file else None
-    target_ip = args.ip.strip() if args.ip else None
-    target_statuses = set(args.status.split(',')) if args.status else None
+    target_file = request_path(as_text(args.file).strip()).lower() if args.file else None
+    if args.file and not target_file:
+        parser.error('--file requiere una ruta o nombre de archivo')
+    target_ip = normalize_ip(args.ip.strip()) if args.ip else None
+    if args.ip and not target_ip:
+        parser.error('--ip requiere una dirección IPv4 o IPv6 válida')
+    target_statuses = set(code.strip() for code in args.status.split(',')) if args.status else set()
+    if any(not re.match(r'^[1-5][0-9]{2}$', code) for code in target_statuses):
+        parser.error('--status requiere códigos HTTP separados por comas')
 
     log_files = get_domlog_files(server, domain=domain, custom_path=args.log_path)
     if not log_files:
@@ -258,105 +462,74 @@ def main():
 
     suspicious_hits = 0
     total_parsed = 0
+    matched = 0
     raw_evidence = []
-    seen_raw = set()
+    xff_counter = collections.Counter()
+    read_errors = 0
 
     for path in log_files:
         try:
-            opener = gzip.open if path.endswith('.gz') else open
-            with opener(path, 'rt', encoding='utf-8', errors='replace') as fh:
-                for line in fh:
-                    m = LOG_PATTERN.match(line)
-                    if not m:
+            for line in log_lines(path):
+                event = parse_access(line, proxies)
+                if event is None:
+                    continue
+                timestamp, _, method, uri, status, agent, connection = event
+                if not time_start <= timestamp <= time_end:
+                    continue
+                total_parsed += 1
+                peer, _, origin = connection
+                resource = request_path(uri)
+                if target_ip and target_ip != (origin or peer):
+                    continue
+                if args.post_only and method != 'POST':
+                    continue
+                if target_statuses and status not in target_statuses:
+                    continue
+                if target_file:
+                    comparable = resource.lower()
+                    if '/' not in target_file:
+                        comparable = comparable.rsplit('/', 1)[-1]
+                    if target_file != comparable:
                         continue
 
-                    ip, ident, date_str, method, uri, status, size, referer, uagent = m.groups()
-                    t_req = parse_clf_date(date_str)
-                    if not t_req:
-                        continue
+                matched += 1
+                suspicious_hits += bool(is_suspicious_uri(resource) or target_file)
+                ip_counter[origin or peer] += 1
+                xff_counter[connection_label(connection)] += 1
+                uri_counter[resource] += 1
+                status_counter[status] += 1
+                if method == 'POST':
+                    post_uris[resource] += 1
+                if agent:
+                    user_agents[redact(agent)[:90]] += 1
+                hourly_activity[timestamp.strftime('%Y-%m-%d %H:00')] += 1
 
-                    if not (time_start <= t_req <= time_end):
-                        continue
+                if ref_time:
+                    bucket = before_activity if timestamp < ref_time else after_activity
+                    bucket['%s %s %s (%s)' % (timestamp.strftime('%H:%M:%S'), method,
+                                               resource, origin or peer)] += 1
+                if len(raw_evidence) < 25:
+                    raw_evidence.append(line)
+        except LOG_READ_ERRORS as exc:
+            read_errors += 1
+            read_warning(path, exc)
 
-                    total_parsed += 1
+    out = [
+        'Fuente o herramienta de investigación',
+        '02. Web Access Investigator (%s)' % server,
+        'Título/resumen de consulta',
+        'Accesos web de %s a %s UTC' % (time_start, time_end),
+        u'Dominio=%s archivo=%s IP=%s POST=%s HTTP=%s' % (
+            as_text(domain or '-'), target_file or '-', target_ip or '-', args.post_only,
+            ','.join(sorted(target_statuses)) or '-'),
+        'Hallazgos principales',
+        'Access logs: %d archivos localizados, %d errores de lectura.' % (len(log_files), read_errors),
+        'Peticiones en rango: %d; coincidencias: %d; sospechosas: %d' % (
+            total_parsed, matched, suspicious_hits),
+    ]
 
-                    # Filtros de búsqueda
-                    if target_ip and ip != target_ip:
-                        continue
-                    if args.post_only and method != 'POST':
-                        continue
-                    if target_statuses and status not in target_statuses:
-                        continue
-                    if target_file and target_file not in uri.lower():
-                        continue
-
-                    # Análisis de contenido sospechoso
-                    is_susp = is_suspicious_uri(uri) or (target_file and target_file in uri.lower())
-                    if is_susp:
-                        suspicious_hits += 1
-
-                    ip_counter[ip] += 1
-                    uri_counter[uri.split('?')[0]] += 1
-                    status_counter[status] += 1
-                    if method == 'POST':
-                        post_uris[uri.split('?')[0]] += 1
-                    if uagent:
-                        user_agents[uagent[:90]] += 1
-
-                    hourly_activity[t_req.strftime('%Y-%m-%d %H:00')] += 1
-
-                    if ref_time:
-                        if t_req < ref_time:
-                            before_activity["[ANTES %s] %s %s (%s)" % (t_req.strftime('%H:%M:%S'), method, uri, ip)] += 1
-                        else:
-                            after_activity["[DESPUÉS %s] %s %s (%s)" % (t_req.strftime('%H:%M:%S'), method, uri, ip)] += 1
-
-                    # Recolectar evidencia cruda completa
-                    # Priorizar peticiones a archivos sospechosos, POSTs o peticiones con status 200
-                    if line not in seen_raw and len(raw_evidence) < 25:
-                        if is_susp or method == 'POST' or target_ip or target_file:
-                            seen_raw.add(line)
-                            raw_evidence.append(line.rstrip('\n'))
-
-        except (OSError, EOFError):
-            continue
-
-    # Si la lista de evidencia es corta, rellenar con las primeras líneas encontradas
-    if len(raw_evidence) < 5 and total_parsed > 0:
-        # Volver a pasar para obtener al menos 5 líneas
-        for path in log_files[:2]:
-            try:
-                opener = gzip.open if path.endswith('.gz') else open
-                with opener(path, 'rt', encoding='utf-8', errors='replace') as fh:
-                    for line in fh:
-                        if line not in seen_raw and len(raw_evidence) < 5:
-                            seen_raw.add(line)
-                            raw_evidence.append(line.rstrip('\n'))
-            except Exception:
-                pass
-
-    # Generación de reporte
-    out = []
-    out.append("=" * 80)
-    out.append("02. WEB ACCESS INVESTIGATOR — REPORTE FORENSE DE ACCESOS WEB")
-    out.append("=" * 80)
-    out.append("Servidor: %s" % server.upper())
-    if domain:
-        out.append("Dominio investigado: %s" % domain)
-    if target_file:
-        out.append("Filtro de archivo/endpoint: %s" % target_file)
-    if target_ip:
-        out.append("Filtro de IP origen: %s" % target_ip)
-    if args.post_only:
-        out.append("Modo: Exclusivamente peticiones POST")
-    out.append("Ventana temporal: %s a %s" % (
-        time_start.strftime('%Y-%m-%d %H:%M:%S'),
-        time_end.strftime('%Y-%m-%d %H:%M:%S')
-    ))
-    out.append("Archivos de log procesados: %d" % len(log_files))
-    out.append("Peticiones analizadas en rango: %d" % total_parsed)
-    out.append("Peticiones sospechosas detectadas: %d" % suspicious_hits)
-    out.append("-" * 80)
+    if domain and (server == 'generic' or args.log_path):
+        out.append('El dominio requiere un log propio; CLF no incluye el host virtual.')
 
     # Tablas de resumen
     def add_table(title, counter, top_n=args.top, unit='peticiones'):
@@ -366,7 +539,7 @@ def main():
             out.append("Sin registros.")
             return
         for k, v in counter.most_common(top_n):
-            out.append("{0:>8} {1} {2}".format(v, unit, k))
+            out.append(u"{0:>8} {1} {2}".format(v, unit, k))
 
     add_table("TOP IPs CON MÁS ACCESOS", ip_counter)
     add_table("TOP RECURSOS / ENDPOINTS SOLICITADOS", uri_counter)
@@ -375,6 +548,8 @@ def main():
     add_table("TOP USER-AGENTS", user_agents)
     add_table("DISTRIBUCIÓN HORARIA DE PETICIONES", hourly_activity)
 
+    add_table("Access logs / XFF", xff_counter)
+
     if ref_time:
         out.append("\n" + "=" * 80)
         out.append("CRONOLOGÍA ALREDEDOR DEL EVENTO (%s):" % ref_time.strftime('%Y-%m-%d %H:%M:%S'))
@@ -382,35 +557,9 @@ def main():
         add_table("ACTIVIDAD PREVIA AL EVENTO (ANTES)", before_activity, top_n=10)
         add_table("ACTIVIDAD POSTERIOR AL EVENTO (DESPUÉS)", after_activity, top_n=10)
 
-    # ==============================================================================
-    # SECCIÓN DE EVIDENCIA PARA IRIS (LÍNEAS CRUDAS DE LOG)
-    # ==============================================================================
-    out.append("\n" + "=" * 80)
-    out.append("EVIDENCIA PARA IRIS (LÍNEAS CRUDAS / LOG SNIPPETS COMPLETOS)")
-    out.append("Copiar y pegar las siguientes líneas directamente en el ticket de IRIS:")
-    out.append("=" * 80)
-    if raw_evidence:
-        for idx, line in enumerate(raw_evidence, 1):
-            out.append("[%02d] %s" % (idx, line))
-    else:
-        out.append("(No se encontraron líneas que coincidan con los criterios)")
-
-    out.append("\n" + "=" * 80)
-    out.append("FIN DEL REPORTE")
-    out.append("=" * 80)
-
-    result_text = "\n".join(out) + "\n"
-
-    if args.output:
-        try:
-            with open(args.output, 'w', encoding='utf-8') as fh:
-                fh.write(result_text)
-            print("[+] Reporte de accesos web guardado exitosamente en: %s" % args.output)
-        except OSError as e:
-            print("[!] Error al guardar archivo: %s" % e, file=sys.stderr)
-            print(result_text)
-    else:
-        print(result_text)
+    out.extend(['', 'Detalles forenses y evidencia', 'Access logs — líneas coincidentes'])
+    out.extend(raw_evidence or ['Sin líneas que coincidan con los filtros.'])
+    write_report(out, args.output)
 
 
 if __name__ == '__main__':
