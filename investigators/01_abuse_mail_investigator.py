@@ -76,7 +76,7 @@ def unique_files(paths):
             yield path
 
 
-def rotated_files(stems):
+def rotated_files(stems, since=None):
     paths = []
     for stem in stems:
         paths.extend(path for path in glob.glob(glob_escape(stem) + '*')
@@ -88,7 +88,19 @@ def rotated_files(stems):
             arch_stem = os.path.join(archive_dir, base)
             paths.extend(path for path in glob.glob(glob_escape(arch_stem) + '*')
                          if ROTATION.match(path[len(arch_stem):]))
-    return list(unique_files(paths))
+    found = list(unique_files(paths))
+    if since is not None:
+        cutoff = time.mktime(since.timetuple()) - 86400
+        stem_set = set(os.path.realpath(s) for s in stems if os.path.isfile(s))
+        filtered = []
+        for p in found:
+            try:
+                if os.path.realpath(p) in stem_set or os.path.getmtime(p) >= cutoff:
+                    filtered.append(p)
+            except OSError:
+                filtered.append(p)
+        return filtered
+    return found
 
 
 def glob_escape(path):
@@ -100,13 +112,18 @@ def log_lines(path):
     suffix = os.path.splitext(path)[1]
     if suffix not in ('.gz', '.bz2', '.xz'):
         suffix = os.path.splitext(os.path.realpath(path))[1]
+    if suffix not in ('.gz', '.bz2', '.xz'):
+        with io.open(path, 'r', encoding='utf-8', errors='replace') as stream:
+            for line in stream:
+                yield line.rstrip('\r\n')
+        return
     process = None
     if suffix == '.xz' and lzma is None:
         process = subprocess.Popen(['xz', '-dc', '--', path], stdout=subprocess.PIPE)
         stream = process.stdout
     else:
         opener = {'.gz': gzip.open, '.bz2': bz2.BZ2File,
-                  '.xz': lzma.open if lzma else None}.get(suffix, open)
+                  '.xz': lzma.open if lzma else None}[suffix]
         stream = opener(path, 'rb')
     try:
         for raw in stream:
@@ -240,13 +257,18 @@ def parse_clf_date(value):
     match = CLF_DATE.match(value)
     if not match:
         return None
-    day, month, year, clock, sign, hours, minutes = match.groups()
-    month_number = int(month) if month.isdigit() else MONTHS.get(month.title())
+    p1, p2, year, clock, sign, hours, minutes = match.groups()
+    if p2.isdigit():
+        v1, v2 = int(p1), int(p2)
+        day_num, month_number = (v1, v2) if v1 > 12 else (v2, v1)
+    else:
+        day_num = int(p1)
+        month_number = MONTHS.get(p2.title())
     if not month_number or int(hours) > 23 or int(minutes) > 59:
         return None
     try:
-        wall_time = dt.datetime.strptime('%s-%02d-%s %s' % (year, month_number, day, clock),
-                                        '%Y-%m-%d %H:%M:%S')
+        wall_time = dt.datetime(int(year), month_number, day_num,
+                                int(clock[0:2]), int(clock[3:5]), int(clock[6:8]))
         offset = dt.timedelta(hours=int(hours), minutes=int(minutes))
         return wall_time - offset if sign == '+' else wall_time + offset
     except (ValueError, OverflowError):
@@ -413,7 +435,9 @@ def parse_syslog_time(line, now):
     m = ISOLOG_LINE.match(line)
     if m:
         try:
-            value = dt.datetime.strptime(m.group(1).replace('T', ' '), '%Y-%m-%d %H:%M:%S')
+            ds = m.group(1)
+            value = dt.datetime(int(ds[0:4]), int(ds[5:7]), int(ds[8:10]),
+                                int(ds[11:13]), int(ds[14:16]), int(ds[17:19]))
             offset = m.group(2)
             if not offset:
                 return local_to_utc(value)
@@ -432,7 +456,8 @@ def parse_syslog_time(line, now):
         return None
     month, day, clock = MONTHS[m.group(1)], int(m.group(2)), m.group(3)
     try:
-        candidate = dt.datetime.strptime('%04d-%02d-%02d %s' % (now.year, month, day, clock), '%Y-%m-%d %H:%M:%S')
+        candidate = dt.datetime(now.year, month, day,
+                                int(clock[0:2]), int(clock[3:5]), int(clock[6:8]))
     except ValueError:
         return None
     if candidate > now + dt.timedelta(days=1):
@@ -455,6 +480,9 @@ def search_webmail_forwarder(access_logs, local_sends, proxies, stats):
     matched = collections.Counter()
     evidence = []
     for line in read_lines(access_logs, stats):
+        low = line.lower()
+        if 'post ' not in low or ('webmail' not in low and 'roundcube' not in low and '3rdparty' not in low):
+            continue
         event = parse_access(line, proxies)
         if event is None:
             continue
@@ -578,10 +606,12 @@ def main():
 
     now = dt.datetime.now()
     since = now - dt.timedelta(days=args.days)
+    since_str = since.strftime('%Y-%m-%d %H:%M:%S')
+    now_str = now.strftime('%Y-%m-%d %H:%M:%S')
 
-    exim_files = rotated_files([exim_stem])
-    mail_files = rotated_files([args.mail_log] if args.mail_log else mail_stems)
-    access_files = rotated_files([args.cpanel_access_log] if args.cpanel_access_log else cpanel_access_stems)
+    exim_files = rotated_files([exim_stem], since=since if args.days > 0 else None)
+    mail_files = rotated_files([args.mail_log] if args.mail_log else mail_stems, since=since if args.days > 0 else None)
+    access_files = rotated_files([args.cpanel_access_log] if args.cpanel_access_log else cpanel_access_stems, since=since if args.days > 0 else None)
 
     if not exim_files:
         print("[!] ERROR: No se encontraron archivos de log de Exim en la ruta '%s'." % exim_stem, file=sys.stderr)
@@ -607,12 +637,18 @@ def main():
             evidence[source].append(line)
 
     for line in read_lines(exim_files, source_stats['Exim']):
+        ts_prefix = line[:19]
+        if len(ts_prefix) == 19 and ts_prefix[4] == '-' and ts_prefix[10] == ' ':
+            if ts_prefix < since_str or ts_prefix > now_str:
+                continue
         cwd_match = EXIM_CWD.match(line)
         event = cwd_match or EXIM_LINE.match(line)
         if not event:
             continue
         try:
-            timestamp = dt.datetime.strptime(event.group(1), '%Y-%m-%d %H:%M:%S')
+            ds = event.group(1)
+            timestamp = dt.datetime(int(ds[0:4]), int(ds[5:7]), int(ds[8:10]),
+                                    int(ds[11:13]), int(ds[14:16]), int(ds[17:19]))
         except ValueError:
             continue
         if not since <= timestamp <= now:
@@ -699,6 +735,8 @@ def main():
     dovecot_ok, dovecot_fail, dovecot_links = [collections.Counter() for _ in range(3)]
     utc_since, utc_now = local_to_utc(since), local_to_utc(now)
     for line in read_lines(mail_files, source_stats['Dovecot']):
+        if 'dovecot' not in line.lower():
+            continue
         if not re.search(r'\bdovecot(?:\[\d+\])?:', line, re.I):
             continue
         stamp = parse_syslog_time(line, now)
