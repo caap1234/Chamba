@@ -205,8 +205,8 @@ python3 09_service_health_check.py --check-miners
 ---
 
 ### 10. DNS & Subdomain Changes Investigator
-Audita modificaciones en registros de zonas DNS (ZoneEdit, creación de registros A, CNAME, TXT, MX, edición masiva `mass_edit_zone`), creación de subdominios y dominios adicionales en logs actuales y archivados (`archive/access_log-*.gz`).
-Extrae la IP real del actor vía `X-Forwarded-For` y omite automáticamente la IP del analista (`72.249.55.*`).
+Audita modificaciones en registros de zonas DNS (`ZoneEdit::add_zone_record`, `edit_zone_record`, `remove_zone_record`, `fetchzone_records`, `/execute/DNS/mass_edit_zone`, `/execute/DNS/parse_zone`), `SAVEZONE` en `dnsadmin_log`, creación de subdominios y dominios adicionales en logs actuales y archivados (`archive/access_log-*.gz`).
+Correlaciona `access_log`, `dnsadmin_log`, `session_log`, `login_log`, `/etc/userdomains` y `/var/named/*.db`, decodifica `SAVEZONE` (comparando versiones consecutivas de zona y deduplicando réplicas de DNS Cluster), distingue `X-Forwarded-For` reportado vía proxy local vs corroborado, y extrae seriales SOA incluso sin comentario `; Serial`.
 Si la modificación se realizó en fechas sin registros de logs (por rotación o expiración de retención), inspecciona `/home/usuario/.lastlogin` y el archivo de zona física `/var/named/<dominio>.db` para identificar quién accedió a la cuenta en esa fecha.
 
 ```bash
@@ -237,4 +237,14 @@ Cada investigador estructura su reporte para registro directo en la bitácora de
 - **Detalles forenses y evidencia** (en notas independientes por fuente cuando corresponde)
 
 Las líneas de log crudas se presentan exactamente como aparecen en origen (sin numeraciones `[001]`, prefijos ni adornos), separadas de cualquier interpretación y con redacción automática de secretos, tokens, `cpsess` y `session_id`.
+
+---
+
+## 🛠️ Mejoras recientes de precisión forense y compatibilidad
+
+- **Compatibilidad multi-versión**: Validado en Python 2.7, Python 3.6 y Python 3.12+ (sin advertencias de `utcnow`/`utcfromtimestamp`).
+- **Logs rotados y `archive/`**: Descubrimiento uniforme de rotaciones (`.gz`, `.bz2`, `.xz`, sufijos por fecha o mes `-Dec-2026.gz`) y subdirectorios `archive/`, además de reporte explícito de errores de lectura/permisos.
+- **Investigator 04**: Soporte para `IP proxy usuario` en `access_log`, correlación de `session_log`/`login_log` antes de filtrar, distinción entre `POST /login` HTTP 200 y autenticación confirmada, y `XFF` reportado vía proxy local vs corroborado.
+- **Investigator 06**: Resumen de `NS`, `MX`, `TXT` (`SPF`/`DMARC`) y `SOA`, distinción `NXDOMAIN`/`NODATA`/`SERVFAIL`/`REFUSED`/`TIMEOUT`, comparación contra servidores autoritativos (`NS`), rangos CDN acotados, `--no-geo` y filtrado de `--log-files` por dominio objetivo.
+- **Investigator 10**: Correlación multi-fuente (`access_log` + `dnsadmin_log` + `session_log` + `login_log` + `/etc/userdomains` + `/var/named/*.db`), decodificación y diff de `SAVEZONE`, deduplicación de DNS Cluster, soporte `/execute/DNS/parse_zone` y pre-filtro rápido para `access_log` de gran tamaño.
 

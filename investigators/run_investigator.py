@@ -155,6 +155,9 @@ def main():
             input("Presiona Enter para continuar...")
             continue
 
+        local_path = os.path.join(SCRIPT_DIR, script_name)
+        is_temp = os.path.realpath(script_path) != os.path.realpath(local_path)
+
         print("\n" + "=" * 80)
         print("EJECUTANDO: [%s] %s" % (num, name))
         print("=" * 80)
@@ -163,18 +166,29 @@ def main():
         print("  2) Ver ayuda completa y ejemplos (--help)")
         print("  3) Personalizar parámetros manualmente en línea de comandos")
         print("  4) Ejecución rápida estándar con valores por defecto")
-        mode_sel = input("Opción [1-4, def: 1]: ").strip()
+        try:
+            mode_sel = input("Opción [1-4, def: 1]: ").strip()
+        except EOFError:
+            mode_sel = '1'
 
         cmd = [sys.executable, script_path]
         if mode_sel == '2':
             cmd.append('--help')
         elif mode_sel == '3':
-            user_params = input("Ingresa los argumentos (ej. --server cpanel --email user@dom.com): ").strip()
+            try:
+                user_params = input("Ingresa los argumentos (ej. --server cpanel --email user@dom.com): ").strip()
+            except EOFError:
+                user_params = ''
             if user_params:
                 try:
                     cmd.extend(shlex.split(user_params))
                 except ValueError as e:
                     print("[!] Error al parsear argumentos: %s" % e)
+                    if is_temp and os.path.isfile(script_path):
+                        try:
+                            os.remove(script_path)
+                        except OSError:
+                            pass
                     continue
         elif mode_sel == '4':
             pass
@@ -190,6 +204,12 @@ def main():
             print("\n[!] Ejecución interrumpida por el usuario.")
         except Exception as e:
             print("\n[!] Error ejecutando módulo: %s" % e)
+        finally:
+            if is_temp and os.path.isfile(script_path):
+                try:
+                    os.remove(script_path)
+                except OSError:
+                    pass
 
         print("\n" + "-" * 80)
         try:

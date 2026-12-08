@@ -185,9 +185,21 @@ def contains_ip(line, target):
 
 
 ROTATED_SUFFIX = re.compile(
-    r'^(?:(?:[.-]\d+(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
+    r'^(?:(?:[.-](?:\d+|[A-Za-z]{3})(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
     re.I
 )
+
+
+def utc_now():
+    if hasattr(dt, 'timezone'):
+        return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    return dt.datetime.utcnow()
+
+
+def utc_from_timestamp(ts):
+    if hasattr(dt, 'timezone'):
+        return dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None)
+    return dt.datetime.utcfromtimestamp(ts)
 
 
 def log_paths(patterns, errors, seen=None, include_rotations=False):
@@ -197,6 +209,13 @@ def log_paths(patterns, errors, seen=None, include_rotations=False):
         if literal and include_rotations:
             matches = [path for path in glob.glob(pattern + '*')
                        if ROTATED_SUFFIX.match(path[len(pattern):])]
+            parent = os.path.dirname(pattern)
+            base = os.path.basename(pattern)
+            archive_dir = os.path.join(parent, 'archive')
+            if parent and os.path.isdir(archive_dir):
+                arch_pat = os.path.join(archive_dir, base)
+                matches.extend(path for path in glob.glob(arch_pat + '*')
+                               if ROTATED_SUFFIX.match(path[len(arch_pat):]))
         else:
             matches = glob.glob(pattern)
         if not matches and literal:
@@ -297,8 +316,8 @@ def get_file_metadata(filepath):
             except KeyError:
                 pass
         record.update(size=st.st_size, mode=oct(stat.S_IMODE(st.st_mode)),
-                      uid=st.st_uid, owner=owner, mtime=dt.datetime.utcfromtimestamp(st.st_mtime),
-                      ctime=dt.datetime.utcfromtimestamp(st.st_ctime),
+                      uid=st.st_uid, owner=owner, mtime=utc_from_timestamp(st.st_mtime),
+                      ctime=utc_from_timestamp(st.st_ctime),
                       local_mtime=dt.datetime.fromtimestamp(st.st_mtime),
                       local_ctime=dt.datetime.fromtimestamp(st.st_ctime))
         if stat.S_ISLNK(st.st_mode):
@@ -466,7 +485,7 @@ def main():
     target = args.output or 'evidencia_%s_%s.txt' % (
         re.sub(r'[^a-zA-Z0-9_-]', '_', case_id), now_local.strftime('%Y%m%d_%H%M%S'))
     content = report('05. Abuse Evidence Collector', '%s | %s | %s UTC' %
-                     (case_id, abuse_type, dt.datetime.utcnow()), findings, evidence)
+                     (case_id, abuse_type, utc_now()), findings, evidence)
     emit(content, target)
     emit(content)
 

@@ -196,9 +196,15 @@ def address_summary(addresses):
 
 
 ROTATED_SUFFIX = re.compile(
-    r'^(?:(?:[.-]\d+(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
+    r'^(?:(?:[.-](?:\d+|[A-Za-z]{3})(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
     re.I
 )
+
+
+def utc_now():
+    if hasattr(dt, 'timezone'):
+        return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    return dt.datetime.utcnow()
 
 
 def log_paths(patterns, errors, seen=None, include_rotations=False):
@@ -278,7 +284,7 @@ def suspicious_iis_path(uri):
 def analyze_iis_logs(iis_dirs, since_dt, target_ip=None, target_status=None,
                      until_dt=None, xff_fields=None):
     """Fechas de entrada y registros W3C en UTC, con límites inclusivos."""
-    until_dt = dt.datetime.utcnow() if until_dt is None else until_dt
+    until_dt = utc_now() if until_dt is None else until_dt
     target = ip_key(target_ip)
     if target_ip and target is None:
         raise ValueError('IP inválida')
@@ -484,7 +490,7 @@ def main():
         parser.error('El modo live requiere Windows')
     if args.rdp_check and mode != 'live':
         parser.error('--rdp-check requiere el modo live de Windows')
-    now = dt.datetime.utcnow()
+    now = utc_now()
     since = now - dt.timedelta(days=args.days)
     if args.iis_dir:
         paths = [args.iis_dir]

@@ -197,7 +197,7 @@ def forwarded_header(line):
 
 
 ROTATED_SUFFIX = re.compile(
-    r'^(?:(?:[.-]\d+(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
+    r'^(?:(?:[.-](?:\d+|[A-Za-z]{3})(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
     re.I
 )
 

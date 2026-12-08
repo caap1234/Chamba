@@ -108,9 +108,10 @@ class TestInvestigator04AccountAccess(unittest.TestCase):
         self.assertIsNotNone(d)
         self.assertEqual((d.year, d.month, d.day), (2026, 11, 2))
 
-        # 2. XFF: peer loopback confiable vs peer externo no confiable
+        # 2. XFF: peer loopback (proxy local confiable, pero XFF no verificado hasta corroborar) vs peer externo
         xff_ok = mod.extract_ip_chain('127.0.0.1', '"X-Forwarded-For: 198.51.100.77, 10.0.0.2"')
-        self.assertTrue(xff_ok['xff_verified'])
+        self.assertTrue(xff_ok['xff_trusted_proxy'])
+        self.assertFalse(xff_ok['xff_verified'])
         self.assertEqual(xff_ok['origin_ip'], '198.51.100.77')
         self.assertEqual(xff_ok['connection_ip'], '127.0.0.1')
 
@@ -478,7 +479,7 @@ class TestSyntheticInvestigations(LogFixtures):
                                         'nslookup', 'A'), ['104.32.1.2'])
         self.assertEqual(mod.answer_ips(dig_answer, 'dig', 'A'), ['104.16.1.2', '104.32.1.2', '192.0.2.53'])
         for ip, expected in [('104.15.255.255', None), ('104.16.0.0', 'Cloudflare'),
-                             ('104.31.255.255', 'Cloudflare'), ('104.32.0.0', None)]:
+                             ('104.27.255.255', 'Cloudflare'), ('104.28.0.0', None), ('104.32.0.0', None)]:
             self.assertEqual(mod.cdn_hint(ip), expected)
         with mock.patch.object(mod, 'run_command', side_effect=command) as commands, mock.patch.object(
             mod, 'query_ip_info', return_value=None
@@ -784,6 +785,121 @@ class TestProductionRegressions(unittest.TestCase):
                 mod.os.stat = orig_stat
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_10_airespac_mass_edit_and_savezone_correlation(self):
+        sys.path.insert(0, INV_DIR)
+        try:
+            mod = __import__('10_dns_subdomain_changes_investigator')
+        finally:
+            sys.path.pop(0)
+
+        tmp = tempfile.mkdtemp(prefix='inv10_reg_')
+        try:
+            access_path = os.path.join(tmp, 'access_log')
+            dnsadmin_path = os.path.join(tmp, 'dnsadmin_log')
+            userdomains_path = os.path.join(tmp, 'userdomains')
+
+            with open(userdomains_path, 'w') as fh:
+                fh.write('saxkarenmiranda.com: airespac\n')
+
+            with open(access_path, 'w') as fh:
+                fh.write(
+                    '127.0.0.1 - airespac [12/08/2026:00:44:33 -0000] '
+                    '"POST /cpsess4934750097/execute/DNS/mass_edit_zone HTTP/1.1" 200 0 '
+                    '"https://airespacio.com:2083/" "Mozilla/5.0" "s" "X-Forwarded-For: 179.6.103.221" 2083\n'
+                )
+                fh.write(
+                    '127.0.0.1 - airespac [12/08/2026:00:44:30 -0000] '
+                    '"POST /cpsess4934750097/execute/DNS/parse_zone HTTP/1.1" 200 0 '
+                    '"https://airespacio.com:2083/" "Mozilla/5.0" "s" "X-Forwarded-For: 179.6.103.221" 2083\n'
+                )
+
+            zdata1 = (
+                '$TTL 14400\n'
+                '@ 86400 IN SOA ns1.example.com. root.example.com. (\n'
+                '  2026120701\n  3600\n  1800\n  1209600\n  86400 )\n'
+                'saxkarenmiranda.com. 14400 IN A 74.207.224.40\n'
+            )
+            zdata2 = zdata1 + 'telsurenlinea\t14400\tIN\tA\t74.207.224.40\n'
+            from urllib.parse import quote as uq
+            with open(dnsadmin_path, 'w') as fh:
+                fh.write(
+                    '[2026-12-07 18:40:00 -0600] info [dnsadmin] SAVEZONE '
+                    'zone=saxkarenmiranda.com&zonedata=%s 1: OK\n' % uq(zdata1)
+                )
+                # Dos réplicas cluster en el mismo instante
+                line2 = (
+                    '[2026-12-07 18:44:33 -0600] info [dnsadmin] SAVEZONE '
+                    'zone=saxkarenmiranda.com&zonedata=%s 1: OK\n' % uq(zdata2)
+                )
+                fh.write(line2)
+                fh.write(line2.replace('18:44:33', '18:44:34'))
+
+            orig_get_logs = mod.get_log_files
+            orig_load_ud = mod.load_userdomains_map
+            orig_argv = list(sys.argv)
+            buf = io.StringIO()
+            orig_stdout = sys.stdout
+            try:
+                def fake_get_logs(include_archive=True, since_dt=None, patterns=('access_log*', 'dnsadmin_log*'), include_da=True):
+                    if 'session_log*' in patterns:
+                        return []
+                    return [access_path, dnsadmin_path]
+                mod.get_log_files = fake_get_logs
+                mod.load_userdomains_map = lambda path='/etc/userdomains': orig_load_ud(userdomains_path)
+                sys.argv = ['10_dns_subdomain_changes_investigator.py', '--domain', 'telsurenlinea.saxkarenmiranda.com', '--days', '0', '--no-geo']
+                sys.stdout = buf
+                mod.main()
+            finally:
+                mod.get_log_files = orig_get_logs
+                mod.load_userdomains_map = orig_load_ud
+                sys.argv = orig_argv
+                sys.stdout = orig_stdout
+
+            out = buf.getvalue()
+            self.assertIn('airespac', out)
+            self.assertIn('179.6.103.221', out)
+            self.assertIn('saxkarenmiranda.com', out)
+            self.assertIn('telsurenlinea.saxkarenmiranda.com', out)
+            self.assertIn('74.207.224.40', out)
+            self.assertIn('Correlación ALTA', out)
+            self.assertIn('cluster_replicas=2', out)
+            self.assertIn('+telsurenlinea.saxkarenmiranda.com (14400 A -> 74.207.224.40)', out)
+            self.assertNotIn('cpsess4934750097', out)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_04_proxy_column_and_06_cdn_range_and_records(self):
+        sys.path.insert(0, INV_DIR)
+        try:
+            mod04 = __import__('04_account_access_investigator')
+            mod06 = __import__('06_dns_domain_investigator')
+        finally:
+            sys.path.pop(0)
+
+        # 04: debe aceptar "IP proxy usuario" además de "IP - usuario"
+        m = mod04.CPANEL_ACCESS_REGEX.match(
+            '127.0.0.1 10.0.0.5 cliente1 [12/08/2026:00:44:33 -0000] "GET /cpsess123/execute/DNS/parse_zone HTTP/1.1" 200 0 "-" "UA" "s" "-" 2083'
+        )
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(2), '10.0.0.5')
+        self.assertEqual(m.group(3), 'cliente1')
+
+        # 06: 104.28.0.1 NO debe atribuirse a Cloudflare (solo 104.16.0.0/13 y 104.24.0.0/14)
+        self.assertIsNone(mod06.cdn_hint('104.28.0.1'))
+        self.assertEqual(mod06.cdn_hint('104.16.1.1'), 'Cloudflare')
+        self.assertEqual(mod06.cdn_hint('104.24.1.1'), 'Cloudflare')
+        # 06: parseo de NS, MX, TXT, SOA
+        dig_out = (
+            'ejemplo.com. 300 IN NS ns1.ejemplo.com.\n'
+            'ejemplo.com. 300 IN MX 10 mail.ejemplo.com.\n'
+            'ejemplo.com. 300 IN TXT "v=spf1 mx -all"\n'
+            'ejemplo.com. 300 IN SOA ns1.ejemplo.com. admin.ejemplo.com. 2026120701 3600 1800 1209600 86400\n'
+        )
+        self.assertEqual(mod06.answer_records(dig_out, 'dig', 'NS'), ['ns1.ejemplo.com.'])
+        self.assertEqual(mod06.answer_records(dig_out, 'dig', 'MX'), ['10 mail.ejemplo.com.'])
+        self.assertEqual(mod06.answer_records(dig_out, 'dig', 'TXT'), ['"v=spf1 mx -all"'])
+        self.assertEqual(len(mod06.answer_records(dig_out, 'dig', 'SOA')), 1)
 
 
 if __name__ == '__main__':

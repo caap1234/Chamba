@@ -203,9 +203,15 @@ def forwarded_header(line):
 
 
 ROTATED_SUFFIX = re.compile(
-    r'^(?:(?:[.-]\d+(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
+    r'^(?:(?:[.-](?:\d+|[A-Za-z]{3})(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
     re.I
 )
+
+
+def utc_now():
+    if hasattr(dt, 'timezone'):
+        return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    return dt.datetime.utcnow()
 
 
 def log_paths(patterns, errors, seen=None, include_rotations=False):
@@ -337,13 +343,51 @@ def answer_ips(output, tool, qtype):
     return sorted(found.values())
 
 
+def answer_records(output, tool, qtype):
+    """Extrae registros NS, MX, TXT, SOA de dig o nslookup."""
+    records = []
+    if tool == 'dig':
+        for line in output.splitlines():
+            s = line.strip()
+            if not s or s.startswith(';'):
+                continue
+            parts = s.split(None, 4)
+            if len(parts) == 5 and parts[1].isdigit() and parts[2] == 'IN' and parts[3].upper() == qtype:
+                val = parts[4].strip()
+                if val and val not in records:
+                    records.append(val)
+    else:
+        for line in output.splitlines():
+            s = line.strip()
+            if qtype == 'NS':
+                m = re.search(r'nameserver\s*=\s*(\S+)', s, re.I)
+                if m and m.group(1) not in records:
+                    records.append(m.group(1))
+            elif qtype == 'MX':
+                m = re.search(r'mail exchanger\s*=\s*(.+)$', s, re.I)
+                if m and m.group(1).strip() not in records:
+                    records.append(m.group(1).strip())
+            elif qtype == 'TXT':
+                m = re.search(r'text\s*=\s*(.+)$', s, re.I)
+                if m and m.group(1).strip() not in records:
+                    records.append(m.group(1).strip())
+            elif qtype == 'SOA':
+                m = re.search(r'(?:origin|primary name server)\s*=\s*(\S+)', s, re.I)
+                if m and m.group(1) not in records:
+                    records.append(m.group(1))
+    return records
+
+
 def cdn_hint(address):
     key = ip_key(address)
     if not key or key[0] != 4:
         return None
     a, b, c, _ = key[1]
-    if (a == 104 and 16 <= b <= 31
-            or (a, b) in ((172, 67), (162, 159))):
+    # Rangos exactos de Cloudflare: 104.16.0.0/13 (16-23), 104.24.0.0/14 (24-27),
+    # 172.64.0.0/13 (64-71), 162.158.0.0/15 (158-159)
+    if ((a == 104 and (16 <= b <= 23 or 24 <= b <= 27))
+            or (a == 172 and 64 <= b <= 71)
+            or (a == 162 and 158 <= b <= 159)):
         return 'Cloudflare'
     if (a, b) == (151, 101):
         return 'Fastly'
@@ -370,18 +414,23 @@ def query_ip_info(ip_addr):
 
 
 
-def append_log_evidence(paths, findings, evidence, limit):
+def append_log_evidence(paths, findings, evidence, limit, domain=None):
     if not paths or limit == 0:
         return
     errors = []
+    target_needle = domain.rstrip('.').lower() if domain else None
     for path in log_paths([item.strip() for item in paths.split(',') if item.strip()],
                           errors, include_rotations=True):
         evidence.extend(['', 'Log | %s' % path])
+        matched_count = 0
         try:
             with open_log(path) as stream:
-                for line in itertools.islice(stream, limit):
+                for line in stream:
                     raw = line.rstrip('\r\n')
+                    if target_needle and target_needle not in raw.lower():
+                        continue
                     evidence.append(raw)
+                    matched_count += 1
                     forwarded = forwarded_header(raw)
                     if forwarded:
                         first = raw.split(None, 1)
@@ -389,9 +438,13 @@ def append_log_evidence(paths, findings, evidence, limit):
                         if addresses['origin_ip']:
                             findings.append('%s | XFF declarado | %s' %
                                             (path, address_summary(addresses)))
+                    if matched_count >= limit:
+                        break
         except (IOError, OSError, EOFError, ValueError, zlib.error,
                 lzma.LZMAError if lzma is not None else IOError) as exc:
             errors.append('%s: %s' % (path, as_text(str(exc))))
+        if target_needle and matched_count == 0:
+            evidence.append('(sin coincidencias para %s)' % target_needle)
     evidence.extend('Lectura: %s' % error for error in errors)
 
 
@@ -411,6 +464,7 @@ def main():
     parser.add_argument('--check-local-ip', action='store_true', help='Comparar A y AAAA con las interfaces locales')
     parser.add_argument('--log-files', help='Logs complementarios separados por coma')
     parser.add_argument('--max-log-lines', type=int, default=15, help='Máximo por log complementario')
+    parser.add_argument('--no-geo', action='store_true', help='Desactivar consultas externas de ASN/GeoIP')
     parser.add_argument('--output', help='Ruta para guardar el reporte')
     parser.add_argument('--interactive', action='store_true', help='Modo interactivo')
 
@@ -456,14 +510,22 @@ def main():
     def collect(name, qtype, server):
         command, (code, stdout, stderr) = execute_dns_query(name, qtype, server)
         tool = command[0]
+        combined_out = (stdout or '') + '\n' + (stderr or '')
         status = re.search(r'\bstatus:\s*([A-Z]+)', stdout) if tool == 'dig' else None
         dns_status = status.group(1) if status else None
         if tool == 'nslookup' and re.search(r'\b(?:NXDOMAIN|non-existent domain)\b',
-                                             stdout + stderr, re.I):
+                                             combined_out, re.I):
             dns_status = 'NXDOMAIN'
         diagnostic_error = re.search(r'(?i)\b(?:SERVFAIL|REFUSED|FORMERR|NOTIMP|'
                                      r'timed?\s*out|no servers could be reached|'
-                                     r'communications error|connection refused)\b', stderr)
+                                     r'communications error|connection refused)\b',
+                                     combined_out if tool == 'nslookup' else stderr)
+        if diagnostic_error and not dns_status:
+            err_tok = diagnostic_error.group(0).upper()
+            if err_tok in ('SERVFAIL', 'REFUSED', 'FORMERR', 'NOTIMP'):
+                dns_status = err_tok
+            elif 'TIMED' in err_tok or 'TIMEOUT' in err_tok:
+                dns_status = 'TIMEOUT'
         success = (code == 0 and dns_status in (None, 'NOERROR', 'NXDOMAIN')
                    and not diagnostic_error)
         evidence.extend(['', '%s | %s | %s | %s' % (tool, name, qtype, server or 'resolver del sistema'),
@@ -477,13 +539,21 @@ def main():
             findings.append(u'%s %s vía %s: consulta fallida (código %s, estado %s)' %
                             (name, qtype, server or 'sistema', code, dns_status or '-'))
             return None
+        if dns_status == 'NXDOMAIN':
+            findings.append(u'%s %s vía %s: NXDOMAIN (dominio inexistente)' %
+                            (name, qtype, server or 'sistema'))
+            return []
         if qtype in ('A', 'AAAA'):
-            return [] if dns_status == 'NXDOMAIN' else answer_ips(stdout, tool, qtype)
-        return []
+            ips = answer_ips(stdout, tool, qtype)
+            if not ips and dns_status == 'NOERROR':
+                findings.append(u'%s %s vía %s: NODATA (sin registros %s)' %
+                                (name, qtype, server or 'sistema', qtype))
+            return ips
+        return answer_records(stdout, tool, qtype)
 
     for qtype in ('A', 'AAAA', 'NS', 'MX', 'TXT', 'SOA'):
         answers[qtype] = collect(domain, qtype, primary)
-    collect('_dmarc.' + domain.rstrip('.'), 'TXT', primary)
+    dmarc_records = collect('_dmarc.' + domain.rstrip('.'), 'TXT', primary)
     hosting = []
     for qtype in ('A', 'AAAA'):
         values = answers[qtype]
@@ -496,6 +566,32 @@ def main():
                     {ip_key(ip) for ip in values} != {ip_key(ip) for ip in alternative}):
                 findings.append('%s difiere vía %s: %s' %
                                 (qtype, resolver, ', '.join(alternative) or 'sin direcciones'))
+
+    for qtype in ('NS', 'MX', 'SOA'):
+        vals = answers.get(qtype)
+        if vals:
+            findings.append('%s: %s' % (qtype, '; '.join(vals[:6])))
+        elif vals is not None:
+            findings.append('%s: sin registros (NODATA/NXDOMAIN)' % qtype)
+
+    txt_vals = answers.get('TXT') or []
+    spf_vals = [t for t in txt_vals if 'v=spf1' in t.lower()]
+    findings.append('SPF: %s' % ('; '.join(spf_vals) if spf_vals else 'no encontrado'))
+    dmarc_vals = [t for t in (dmarc_records or []) if 'v=dmarc1' in t.lower()]
+    findings.append('DMARC: %s' % ('; '.join(dmarc_vals) if dmarc_vals else 'no encontrado'))
+
+    # Comparar resolver primario contra servidores autoritativos (NS)
+    ns_hosts = [ns.rstrip('.') for ns in (answers.get('NS') or [])[:2]]
+    for ns_host in ns_hosts:
+        for qtype in ('A', 'AAAA'):
+            auth_vals = collect(domain, qtype, ns_host)
+            prim_vals = answers.get(qtype)
+            if (prim_vals is not None and auth_vals is not None and
+                    {ip_key(ip) for ip in prim_vals} != {ip_key(ip) for ip in auth_vals}):
+                findings.append('%s difiere entre resolver (%s) y autoritativo (%s): %s' % (
+                    qtype, primary or 'sistema', ns_host, ', '.join(auth_vals) or 'sin direcciones'
+                ))
+
     if args.check_local_ip:
         local = get_local_server_ips()
         matched = sorted(ip for ip in hosting if ip_key(ip) in {ip_key(item) for item in local})
@@ -504,15 +600,15 @@ def main():
     hints = sorted({cdn_hint(ip) for ip in hosting} - {None})
     if hints:
         findings.append('Coincidencia orientativa con rangos CDN: %s' % ', '.join(hints))
-    if hosting:
+    if hosting and not args.no_geo:
         info = query_ip_info(hosting[0])
         if info:
             findings.append('Proveedor/ASN para %s: %s | %s | %s' %
                             (hosting[0], info.get('isp', '-'), info.get('as', '-'),
                              info.get('country', '-')))
-    append_log_evidence(args.log_files, findings, evidence, args.max_log_lines)
+    append_log_evidence(args.log_files, findings, evidence, args.max_log_lines, domain=domain)
     emit(report('06. DNS & Domain Investigator', '%s | %s UTC' %
-                (domain, dt.datetime.utcnow()), findings, evidence), args.output)
+                (domain, utc_now()), findings, evidence), args.output)
 
 
 if __name__ == '__main__':

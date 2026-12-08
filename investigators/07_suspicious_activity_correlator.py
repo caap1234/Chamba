@@ -188,9 +188,15 @@ def contains_ip(line, target):
 
 
 ROTATED_SUFFIX = re.compile(
-    r'^(?:(?:[.-]\d+(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
+    r'^(?:(?:[.-](?:\d+|[A-Za-z]{3})(?:[-_.]\d+)*|\.old|\.bak))?(?:\.(?:gz|bz2|xz))?$',
     re.I
 )
+
+
+def utc_from_timestamp(ts):
+    if hasattr(dt, 'timezone'):
+        return dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None)
+    return dt.datetime.utcfromtimestamp(ts)
 
 
 def log_paths(patterns, errors, seen=None, include_rotations=False):
@@ -200,6 +206,13 @@ def log_paths(patterns, errors, seen=None, include_rotations=False):
         if literal and include_rotations:
             matches = [path for path in glob.glob(pattern + '*')
                        if ROTATED_SUFFIX.match(path[len(pattern):])]
+            parent = os.path.dirname(pattern)
+            base = os.path.basename(pattern)
+            archive_dir = os.path.join(parent, 'archive')
+            if parent and os.path.isdir(archive_dir):
+                arch_pat = os.path.join(archive_dir, base)
+                matches.extend(path for path in glob.glob(arch_pat + '*')
+                               if ROTATED_SUFFIX.match(path[len(arch_pat):]))
         else:
             matches = glob.glob(pattern)
         if not matches and literal:
@@ -290,7 +303,7 @@ def to_utc(value, zone=None):
             raise ValueError('Offset inválido')
         delta = dt.timedelta(hours=hours, minutes=minutes)
         return value - delta if zone[0] == '+' else value + delta
-    return dt.datetime.utcfromtimestamp(time.mktime(value.timetuple())).replace(
+    return utc_from_timestamp(time.mktime(value.timetuple())).replace(
         microsecond=value.microsecond)
 
 
@@ -469,8 +482,10 @@ def main():
         'Dovecot': ['/var/log/maillog', '/var/log/mail.log', '/var/log/dovecot.log'],
     }
     if server == 'cpanel':
-        sources['Web'] = ['/etc/apache2/logs/domlogs/*', '/usr/local/apache/domlogs/*']
-        sources['Panel'] = ['/usr/local/cpanel/logs/login_log', '/usr/local/cpanel/logs/access_log']
+        sources['Web'] = ['/etc/apache2/logs/domlogs/*', '/etc/apache2/logs/domlogs/*/*',
+                          '/usr/local/apache/domlogs/*', '/usr/local/apache/domlogs/*/*']
+        sources['Panel'] = ['/usr/local/cpanel/logs/login_log', '/usr/local/cpanel/logs/session_log',
+                            '/usr/local/cpanel/logs/access_log', '/usr/local/cpanel/logs/dnsadmin_log']
     elif server == 'directadmin':
         sources['Web'] = ['/var/log/httpd/domains/*']
         sources['Panel'] = ['/var/log/directadmin/login.log', '/var/log/directadmin/system.log']
@@ -525,7 +540,7 @@ def main():
                     info = os.lstat(path)
                     if not stat.S_ISREG(info.st_mode):
                         continue
-                    stamp = dt.datetime.utcfromtimestamp(info.st_mtime)
+                    stamp = utc_from_timestamp(info.st_mtime)
                     if t_start <= stamp <= t_end:
                         timeline.append((stamp, 'FILE_MODIFIED', '%s (%d bytes)' %
                                          (path, info.st_size), path, None))

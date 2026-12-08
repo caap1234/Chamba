@@ -70,8 +70,8 @@ CPANEL_LOG_REGEX = re.compile(
 DA_SYSTEM_DATE_REGEX = re.compile(r'^(\d{4}:\d\d:\d\d-\d\d:\d\d:\d\d):?\s+(.*)$')
 
 DNS_KEYWORDS_REGEX = re.compile(
-    r'(?:mass_edit_zone|add_zone_record|edit_zone_record|remove_zone_record|delete_zone_record|'
-    r'edit_zone|savezone|resetzone|addsubdomain|create_subdomain|delsubdomain|delete_subdomain|'
+    r'(?:mass_edit_zone|parse_zone|add_zone_record|edit_zone_record|remove_zone_record|delete_zone_record|'
+    r'edit_zone|savezone|addzone|removezone|killdns|resetzone|reset_zone|addsubdomain|create_subdomain|delsubdomain|delete_subdomain|'
     r'addaddondomain|create_addon_domain|adddomain|deladdondomain|delete_addon_domain|'
     r'addparkeddomain|create_parked_domain|delparkeddomain|delete_parked_domain|unpark|park|'
     r'fetchzone_records|fetchzone|dumpzone|listzones|get_zone|list_subdomains|list_parked|list_addons|'
@@ -194,7 +194,6 @@ def extract_ip_chain(peer_ip, line):
 
     if xff_ips:
         if trusted_peer:
-            xff_verified = True
             non_priv = [x for x in xff_ips if not is_private_or_loopback(x)]
             origin_ip = non_priv[0] if non_priv else xff_ips[0]
             proxy_ips = [x for x in xff_ips if x != origin_ip]
@@ -208,6 +207,7 @@ def extract_ip_chain(peer_ip, line):
         'proxy_ips': proxy_ips,
         'origin_ip': origin_ip or 'N/A',
         'xff_ips': xff_ips,
+        'xff_trusted_proxy': trusted_peer,
         'xff_verified': xff_verified,
     }
 
@@ -241,16 +241,20 @@ def run_cmd(args, timeout_sec=10):
         return 1, '', str(e)
 
 
-def open_log_lines(path):
+def open_log_lines(path, errors=None):
     if path.endswith('.gz'):
         try:
             fh = gzip.open(path, 'rb')
-        except (OSError, IOError):
+        except (OSError, IOError) as e:
+            if errors is not None:
+                errors.append("%s: %s" % (path, e))
             return
         try:
             for raw in fh:
                 yield raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
-        except (OSError, IOError, EOFError, zlib.error):
+        except (OSError, IOError, EOFError, zlib.error) as e:
+            if errors is not None:
+                errors.append("%s: %s" % (path, e))
             return
         finally:
             try:
@@ -260,12 +264,16 @@ def open_log_lines(path):
     elif path.endswith('.bz2'):
         try:
             fh = bz2.BZ2File(path, 'rb')
-        except (OSError, IOError):
+        except (OSError, IOError) as e:
+            if errors is not None:
+                errors.append("%s: %s" % (path, e))
             return
         try:
             for raw in fh:
                 yield raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
-        except (OSError, IOError, EOFError):
+        except (OSError, IOError, EOFError) as e:
+            if errors is not None:
+                errors.append("%s: %s" % (path, e))
             return
         finally:
             try:
@@ -279,18 +287,24 @@ def open_log_lines(path):
                     for raw in fh:
                         yield raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
                 return
-            except Exception:
+            except Exception as e:
+                if errors is not None:
+                    errors.append("%s: %s" % (path, e))
                 return
-        rc, out, _ = run_cmd(['xz', '-dc', path], timeout_sec=15)
+        rc, out, err = run_cmd(['xz', '-dc', path], timeout_sec=15)
         if rc == 0:
             for l in out.splitlines():
                 yield l + '\n'
+        elif errors is not None:
+            errors.append("%s: xz error (%s)" % (path, err.strip() or rc))
     else:
         try:
             with io.open(path, 'r', encoding='utf-8', errors='replace') as fh:
                 for l in fh:
                     yield l
-        except (OSError, IOError):
+        except (OSError, IOError) as e:
+            if errors is not None:
+                errors.append("%s: %s" % (path, e))
             return
 
 
@@ -329,60 +343,61 @@ def detect_server_type():
 def parse_cpanel_date(date_str):
     if not date_str:
         return None
-    m_iso = re.search(r'(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.\d+)?\s*(Z|[+-]\d\d:?\d\d)?', date_str)
+    m_iso = re.search(r'(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.\d+)?\s*(Z|[+-]\d\d:?\d\d)?', date_str)
     if m_iso:
         try:
-            base = dt.datetime.strptime(m_iso.group(1) + ' ' + m_iso.group(2), '%Y-%m-%d %H:%M:%S')
-            return normalize_to_local_naive(base, m_iso.group(3))
+            base = dt.datetime(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)),
+                               int(m_iso.group(4)), int(m_iso.group(5)), int(m_iso.group(6)))
+            return normalize_to_local_naive(base, m_iso.group(7))
         except ValueError:
             pass
 
-    m_num = re.search(r'(\d{1,2})/(\d{1,2})/(\d{4}):(\d\d:\d\d:\d\d)\s*(Z|[+-]\d\d:?\d\d)?', date_str)
+    m_num = re.search(r'(\d{1,2})/(\d{1,2})/(\d{4}):(\d\d):(\d\d):(\d\d)\s*(Z|[+-]\d\d:?\d\d)?', date_str)
     if m_num:
-        p1, p2, year, clock, tz = m_num.groups()
+        p1, p2, year, hh, mm, ss, tz = m_num.groups()
         v1, v2 = int(p1), int(p2)
         if v1 > 12:
             day, mon = v1, v2
         else:
             mon, day = v1, v2
         try:
-            base = dt.datetime.strptime('%04d-%02d-%02d %s' % (int(year), mon, day, clock), '%Y-%m-%d %H:%M:%S')
+            base = dt.datetime(int(year), mon, day, int(hh), int(mm), int(ss))
             return normalize_to_local_naive(base, tz)
         except ValueError:
             pass
 
-    m_clf = re.search(r'(\d{1,2})/([A-Za-z]{3})/(\d{4}):(\d\d:\d\d:\d\d)\s*(Z|[+-]\d\d:?\d\d)?', date_str)
+    m_clf = re.search(r'(\d{1,2})/([A-Za-z]{3})/(\d{4}):(\d\d):(\d\d):(\d\d)\s*(Z|[+-]\d\d:?\d\d)?', date_str)
     if m_clf:
-        day, mon, year, clock, tz = m_clf.groups()
+        day, mon, year, hh, mm, ss, tz = m_clf.groups()
         month = MONTHS.get(mon.capitalize())
         if month:
             try:
-                base = dt.datetime.strptime('%04d-%02d-%02d %s' % (int(year), month, int(day), clock), '%Y-%m-%d %H:%M:%S')
+                base = dt.datetime(int(year), month, int(day), int(hh), int(mm), int(ss))
                 return normalize_to_local_naive(base, tz)
             except ValueError:
                 pass
     return None
 
 
-def get_log_files(include_archive=True, since_dt=None):
+def get_log_files(include_archive=True, since_dt=None, patterns=('access_log*', 'dnsadmin_log*'), include_da=True):
     seen_real = set()
     paths = []
     cpanel_dir = '/usr/local/cpanel/logs'
     if os.path.isdir(cpanel_dir):
-        for pat in ('access_log*', 'dnsadmin_log*'):
+        for pat in patterns:
             for f in glob.glob(os.path.join(cpanel_dir, pat)):
                 if os.path.isfile(f) and not f.endswith(('.offset', '.lock', '.state')):
                     paths.append(f)
         if include_archive:
             archive_dir = os.path.join(cpanel_dir, 'archive')
             if os.path.isdir(archive_dir):
-                for pat in ('access_log*', 'dnsadmin_log*'):
+                for pat in patterns:
                     for f in glob.glob(os.path.join(archive_dir, pat)):
                         if os.path.isfile(f) and not f.endswith(('.offset', '.lock', '.state')):
                             paths.append(f)
 
     da_dir = '/var/log/directadmin'
-    if os.path.isdir(da_dir):
+    if include_da and os.path.isdir(da_dir):
         for f in glob.glob(os.path.join(da_dir, 'system.log*')):
             if os.path.isfile(f):
                 paths.append(f)
@@ -436,7 +451,7 @@ def classify_action(uri, method='GET'):
     """
     u = uri.lower()
     # 1. Consultas de solo lectura primero
-    if any(k in u for k in ('fetchzone_records', 'fetchzone', 'dumpzone', 'listzones', 'get_zone', 'list_subdomains', 'list_parked', 'list_addons')):
+    if any(k in u for k in ('fetchzone_records', 'fetchzone', 'dumpzone', 'listzones', 'get_zone', 'parse_zone', 'list_subdomains', 'list_parked', 'list_addons')):
         return 'CONSULTA / RECONOCIMIENTO DE ZONA', 'QUERY'
 
     # 2. Mutaciones específicas (orden correcto: unpark/del* antes que park/add*)
@@ -448,9 +463,13 @@ def classify_action(uri, method='GET'):
         return 'ELIMINACIÓN REGISTRO DNS', 'MUTATION'
     if 'mass_edit_zone' in u:
         return 'EDICIÓN MASIVA DE ZONA DNS (Zone Editor)', 'MUTATION'
+    if 'addzone' in u:
+        return 'CREACIÓN DE ZONA DNS (dnsadmin)', 'MUTATION'
+    if 'removezone' in u or 'killdns' in u:
+        return 'ELIMINACIÓN DE ZONA DNS (dnsadmin)', 'MUTATION'
     if 'savezone' in u or 'edit_zone' in u:
         return 'GUARDAR / MODIFICAR ZONA DNS', 'MUTATION'
-    if 'resetzone' in u:
+    if 'resetzone' in u or 'reset_zone' in u:
         return 'RESTABLECER ZONA DNS (RESET)', 'MUTATION'
     if 'delsubdomain' in u or 'delete_subdomain' in u:
         return 'ELIMINACIÓN DE SUBDOMINIO', 'MUTATION'
@@ -544,47 +563,273 @@ def domain_matches_target(target, decoded_line_lower, dom, rec_name, fqdn):
     return bool(re.search(r'(?:^|[^a-z0-9.-])%s(?:$|[^a-z0-9.-])' % re.escape(target), decoded_line_lower))
 
 
-def lookup_domain_owner(domain):
-    if not domain:
-        return None
-    domain = domain.lower().strip()
-    userdomains_path = '/etc/userdomains'
-    if os.path.isfile(userdomains_path):
+def load_userdomains_map(path='/etc/userdomains'):
+    mapping = {}
+    if os.path.isfile(path):
         try:
-            with io.open(userdomains_path, 'r', encoding='utf-8', errors='replace') as fh:
-                mapping = {}
+            with io.open(path, 'r', encoding='utf-8', errors='replace') as fh:
                 for line in fh:
                     line = line.strip()
                     if line.startswith('#') or ':' not in line:
                         continue
                     d, u = line.split(':', 1)
-                    mapping[d.strip().lower()] = u.strip()
-                if domain in mapping:
-                    return mapping[domain]
-                parts = domain.split('.')
-                for i in range(1, len(parts) - 1):
-                    parent = '.'.join(parts[i:])
-                    if parent in mapping:
-                        return mapping[parent]
+                    d_norm = d.strip().lower().rstrip('.')
+                    u_norm = u.strip()
+                    if d_norm and u_norm:
+                        mapping[d_norm] = u_norm
         except (OSError, IOError):
             pass
+    return mapping
+
+
+def lookup_domain_owner(domain, mapping=None):
+    if not domain:
+        return None
+    domain = domain.lower().strip().rstrip('.')
+    if mapping is None:
+        mapping = load_userdomains_map()
+    if domain in mapping:
+        return mapping[domain]
+    parts = domain.split('.')
+    for i in range(1, len(parts) - 1):
+        parent = '.'.join(parts[i:])
+        if parent in mapping:
+            return mapping[parent]
     return None
 
 
+def extract_soa_serial(content):
+    if not content:
+        return None
+    # Multi-line or single-line SOA: <name> [ttl] [IN] SOA <mname> <rname> ( <serial> ... )
+    m_soa = re.search(
+        r'\bSOA\s+\S+\s+\S+\s*(?:\(\s*)?(\d{6,12})\b',
+        content,
+        re.I | re.S
+    )
+    if m_soa:
+        return m_soa.group(1)
+    m_ser = re.search(r'(\d{8,10})\s*;\s*[Ss]erial', content)
+    if m_ser:
+        return m_ser.group(1)
+    return None
+
+
+def parse_zone_records(zonedata, zone_name):
+    """
+    Parsea registros BIND de zonedata (SAVEZONE o .db).
+    Devuelve (records_list, soa_serial).
+    Cada registro: {'fqdn': str, 'name': str, 'ttl': str, 'rtype': str, 'value': str, 'raw': str}
+    """
+    if not zonedata:
+        return [], None
+    zone_clean = (zone_name or '').lower().strip().rstrip('.')
+    serial = extract_soa_serial(zonedata)
+    records = []
+    default_ttl = ''
+    in_soa_parens = False
+    last_owner = zone_clean
+    rr_types = set(['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SRV', 'NS', 'PTR', 'CAA', 'SPF'])
+
+    for raw_line in zonedata.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(';'):
+            continue
+        if in_soa_parens:
+            if ')' in line:
+                in_soa_parens = False
+            continue
+        if line.upper().startswith('$TTL'):
+            parts = line.split()
+            if len(parts) >= 2:
+                default_ttl = parts[1]
+            continue
+        if line.startswith('$'):
+            continue
+
+        # Strip inline comment outside quotes
+        no_comment = re.sub(r'\s+;.*$', '', line) if '"' not in line else line
+        tokens = no_comment.split()
+        if not tokens:
+            continue
+
+        if 'SOA' in [t.upper() for t in tokens]:
+            if '(' in no_comment and ')' not in no_comment:
+                in_soa_parens = True
+            continue
+
+        idx = 0
+        # Si la línea original empieza con espacio/tab, hereda owner anterior
+        if raw_line[:1] in (' ', '\t'):
+            owner_tok = last_owner
+        else:
+            owner_tok = tokens[0]
+            idx = 1
+
+        ttl = default_ttl
+        while idx < len(tokens):
+            tok_up = tokens[idx].upper()
+            if tok_up in ('IN', 'CH', 'HS'):
+                idx += 1
+                continue
+            if tokens[idx].isdigit() or re.match(r'^\d+[smhdwSMHDW]$', tokens[idx]):
+                ttl = tokens[idx]
+                idx += 1
+                continue
+            break
+
+        if idx >= len(tokens):
+            continue
+        rtype = tokens[idx].upper()
+        if rtype not in rr_types:
+            continue
+        value = ' '.join(tokens[idx + 1:]).strip()
+        if not value:
+            continue
+
+        owner_clean = owner_tok.lower().strip()
+        if owner_clean == '@' or owner_clean == zone_clean + '.':
+            fqdn = zone_clean
+            rel_name = '@'
+        elif owner_clean.endswith('.'):
+            fqdn = owner_clean.rstrip('.')
+            rel_name = fqdn[:-len(zone_clean) - 1] if zone_clean and fqdn.endswith('.' + zone_clean) else fqdn
+        elif zone_clean:
+            if owner_clean == zone_clean or owner_clean.endswith('.' + zone_clean):
+                fqdn = owner_clean
+                rel_name = '@' if owner_clean == zone_clean else owner_clean[:-len(zone_clean) - 1]
+            else:
+                fqdn = '%s.%s' % (owner_clean, zone_clean)
+                rel_name = owner_clean
+        else:
+            fqdn = owner_clean
+            rel_name = owner_clean
+        last_owner = owner_tok
+
+        records.append({
+            'fqdn': fqdn,
+            'name': rel_name,
+            'ttl': ttl or '-',
+            'rtype': rtype,
+            'value': value,
+            'raw': line,
+        })
+    return records, serial
+
+
+def diff_zone_records(prev_records, curr_records):
+    """
+    Compara dos versiones consecutivas de registros de una zona.
+    Devuelve dict con 'added', 'removed', 'modified'.
+    """
+    prev_map = collections.defaultdict(set)
+    curr_map = collections.defaultdict(set)
+    for r in prev_records:
+        prev_map[(r['fqdn'], r['rtype'])].add((r['ttl'], r['value']))
+    for r in curr_records:
+        curr_map[(r['fqdn'], r['rtype'])].add((r['ttl'], r['value']))
+
+    added = []
+    removed = []
+    modified = []
+
+    all_keys = sorted(set(prev_map.keys()) | set(curr_map.keys()))
+    for key in all_keys:
+        fqdn, rtype = key
+        p_vals = prev_map.get(key, set())
+        c_vals = curr_map.get(key, set())
+        if not p_vals and c_vals:
+            for ttl, val in sorted(c_vals):
+                added.append({'fqdn': fqdn, 'rtype': rtype, 'ttl': ttl, 'value': val})
+        elif p_vals and not c_vals:
+            for ttl, val in sorted(p_vals):
+                removed.append({'fqdn': fqdn, 'rtype': rtype, 'ttl': ttl, 'value': val})
+        elif p_vals != c_vals:
+            # Si ambos tienen 1 entrada y cambió valor/TTL -> modificado; si múltiples -> diff puntual
+            if len(p_vals) == 1 and len(c_vals) == 1:
+                p_ttl, p_val = next(iter(p_vals))
+                c_ttl, c_val = next(iter(c_vals))
+                modified.append({
+                    'fqdn': fqdn, 'rtype': rtype,
+                    'old_ttl': p_ttl, 'old_value': p_val,
+                    'ttl': c_ttl, 'value': c_val,
+                })
+            else:
+                for ttl, val in sorted(c_vals - p_vals):
+                    added.append({'fqdn': fqdn, 'rtype': rtype, 'ttl': ttl, 'value': val})
+                for ttl, val in sorted(p_vals - c_vals):
+                    removed.append({'fqdn': fqdn, 'rtype': rtype, 'ttl': ttl, 'value': val})
+
+    return {'added': added, 'removed': removed, 'modified': modified}
+
+
+def parse_dnsadmin_line(line_exact):
+    """
+    Parsea líneas de dnsadmin_log incluyendo SAVEZONE zone=...&zonedata=...
+    y operaciones legacy (add_zone_record, fetchzone_records, etc.).
+    """
+    m_op = re.search(r'\b(SAVEZONE|ADDZONE|REMOVEZONE|KILLDNS|RESETZONE)\b\s+(.*)$', line_exact, re.I)
+    if not m_op:
+        # Fallback para otros eventos dnsadmin_log (ej. add_zone_record, fetchzone_records)
+        m_dom = re.search(r'(?:^|[&\s])(?:zone|domain)=([^&\s]+)', line_exact, re.I)
+        zone = url_unquote(m_dom.group(1)).lower().strip().rstrip('.') if m_dom else ''
+        return {
+            'op': line_exact,
+            'zone': zone,
+            'zonedata': '',
+            'records': [],
+            'serial': None,
+            'ok': True,
+            'status_msg': 'OK',
+        }
+    op = m_op.group(1).upper()
+    rest = m_op.group(2)
+
+    m_zone = re.search(r'(?:^|[&\s])zone=([^&\s]+)', rest, re.I)
+    zone = url_unquote(m_zone.group(1)).lower().strip().rstrip('.') if m_zone else ''
+
+    zonedata = ''
+    m_zd = re.search(r'(?:^|[&\s])zonedata=([^\s]+)', rest, re.I)
+    if m_zd:
+        zonedata = url_unquote(m_zd.group(1).replace('+', ' '))
+
+    # Resultado final en dnsadmin_log: "1: OK" o "0: error"
+    m_res = re.search(r'\b([01]):\s*(.+?)\s*$', line_exact)
+    ok = True
+    status_msg = 'OK'
+    if m_res:
+        ok = (m_res.group(1) == '1')
+        status_msg = m_res.group(2).strip()
+
+    records, serial = parse_zone_records(zonedata, zone) if zonedata else ([], None)
+    return {
+        'op': op,
+        'zone': zone,
+        'zonedata': zonedata,
+        'records': records,
+        'serial': serial,
+        'ok': ok,
+        'status_msg': status_msg,
+    }
+
+
 def inspect_physical_zone_file(domain, target_search=None):
-    info = {'file_exists': False, 'path': None, 'mtime': None, 'serial': None, 'serial_date': None, 'records': []}
+    info = {'file_exists': False, 'path': None, 'zone_domain': None, 'mtime': None, 'serial': None, 'serial_date': None, 'records': []}
     if not domain:
         return info
+    domain = domain.lower().strip().rstrip('.')
     cand_domains = [domain]
     parts = domain.split('.')
     for i in range(1, len(parts) - 1):
         cand_domains.append('.'.join(parts[i:]))
 
     found_path = None
+    found_domain = None
     for d in cand_domains:
         for p in ['/var/named/%s.db' % d, '/var/named/chroot/var/named/%s.db' % d]:
             if os.path.isfile(p):
                 found_path = p
+                found_domain = d
                 break
         if found_path:
             break
@@ -594,14 +839,14 @@ def inspect_physical_zone_file(domain, target_search=None):
 
     info['file_exists'] = True
     info['path'] = found_path
+    info['zone_domain'] = found_domain
     try:
         st = os.stat(found_path)
         info['mtime'] = dt.datetime.fromtimestamp(st.st_mtime)
         with io.open(found_path, 'r', encoding='utf-8', errors='replace') as fh:
             content = fh.read()
-        m_ser = re.search(r'(\d{8,10})\s*;\s*[Ss]erial', content)
-        if m_ser:
-            serial_str = m_ser.group(1)
+        serial_str = extract_soa_serial(content)
+        if serial_str:
             info['serial'] = serial_str
             if len(serial_str) >= 8:
                 try:
@@ -611,8 +856,11 @@ def inspect_physical_zone_file(domain, target_search=None):
                 except Exception:
                     pass
         search_terms = []
-        if len(parts) > 2:
-            search_terms.append(parts[0])
+        if found_domain and domain != found_domain and domain.endswith('.' + found_domain):
+            sub_prefix = domain[:-len(found_domain) - 1]
+            if sub_prefix:
+                search_terms.append(sub_prefix)
+                search_terms.append(sub_prefix.split('.')[0])
         if target_search:
             search_terms.append(target_search)
 
@@ -621,7 +869,7 @@ def inspect_physical_zone_file(domain, target_search=None):
             if not zline_s or zline_s.startswith(';') or zline_s.startswith('$'):
                 continue
             if search_terms:
-                if any(re.search(r'\b' + re.escape(sterm) + r'\b', zline_s, re.I) for sterm in search_terms):
+                if any(re.search(r'(?:^|\s|\.)' + re.escape(sterm) + r'(?:\s|\.|$)', zline_s, re.I) for sterm in search_terms):
                     info['records'].append(zline_s)
             else:
                 if re.search(r'\sIN\s+(?:A|AAAA|CNAME|MX|TXT|SRV|NS)\s', zline_s, re.I):
@@ -800,38 +1048,88 @@ def main():
     since_dt = (now - dt.timedelta(days=args.days)) if args.days > 0 and not date_filter else None
     parsed_df = parse_date_filter(date_filter)
 
-    detected_owner = lookup_domain_owner(target_domain) if target_domain else None
+    userdomains_map = load_userdomains_map()
+    detected_owner = lookup_domain_owner(target_domain, mapping=userdomains_map) if target_domain else None
 
     include_archive = not args.no_archive
     log_files = get_log_files(include_archive=include_archive, since_dt=since_dt)
+    auth_log_files = get_log_files(
+        include_archive=include_archive, since_dt=since_dt,
+        patterns=('session_log*', 'login_log*'), include_da=False
+    )
 
-    matched_events = []
+    read_errors = []
+    # Cargar IPs y sesiones de session_log / login_log para corroborar X-Forwarded-For y actores
+    corroborated_ips_by_user = collections.defaultdict(set)
+    session_events_by_user = collections.defaultdict(list)
+    for auth_path in auth_log_files:
+        is_sess_log = 'session_log' in os.path.basename(auth_path)
+        for raw_line in open_log_lines(auth_path, errors=read_errors):
+            line_s = raw_line.rstrip('\r\n')
+            m_dt = re.search(r'^\[([^\]]+)\]\s+\w+\s+\[([^\]]+)\]\s+(.*)$', line_s)
+            if not m_dt:
+                continue
+            ev_dt = parse_cpanel_date(m_dt.group(1))
+            if since_dt and ev_dt and ev_dt < since_dt:
+                continue
+            body = m_dt.group(3)
+            tokens = body.split()
+            if not tokens:
+                continue
+            peer = tokens[0]
+            ip_info_a = extract_ip_chain(peer, line_s)
+            u_match = re.search(r'\b(?:NEW|PURGE|EXPIRED|CREATE)\s+([a-zA-Z0-9._-]+):|\s-\s+([a-zA-Z0-9._@-]+)\s+"', body)
+            if not u_match:
+                continue
+            u_name = (u_match.group(1) or u_match.group(2) or '').lower()
+            if not u_name:
+                continue
+            if is_sess_log or 'FAILED' not in body.upper():
+                if ip_info_a['origin_ip'] != 'N/A':
+                    corroborated_ips_by_user[u_name].add(ip_info_a['origin_ip'])
+                if ip_info_a['connection_ip'] != 'N/A':
+                    corroborated_ips_by_user[u_name].add(ip_info_a['connection_ip'])
+                m_addr = re.search(r'\baddress=([^\s,]+)', body)
+                if m_addr and is_valid_ip(m_addr.group(1)):
+                    corroborated_ips_by_user[u_name].add(normalize_ip(m_addr.group(1)))
+                session_events_by_user[u_name].append({
+                    'epoch': dt_to_epoch(ev_dt) if ev_dt else 0,
+                    'date_str': m_dt.group(1),
+                    'ip': ip_info_a['origin_ip'],
+                    'raw': line_s,
+                })
+
+    raw_candidates = []
     seen_event_keys = set()
-    ip_counter = collections.Counter()
-    user_counter = collections.Counter()
-    domain_counter = collections.Counter()
-    action_counter = collections.Counter()
-    type_counter = collections.Counter()
-    outcome_counter = collections.Counter()
     files_read = 0
 
     for log_path in log_files:
         files_read += 1
-        is_dnsadmin = 'dnsadmin_log' in os.path.basename(log_path)
-        is_da = 'system.log' in os.path.basename(log_path)
+        bname = os.path.basename(log_path)
+        is_dnsadmin = 'dnsadmin_log' in bname
+        is_da = 'system.log' in bname
 
-        for raw_line in open_log_lines(log_path):
+        for raw_line in open_log_lines(log_path, errors=read_errors):
             line_exact = raw_line.rstrip('\r\n')
-            decoded_line = url_unquote(line_exact)
+            line_low_fast = line_exact.lower()
+            has_dns_hint = ('zone' in line_low_fast or 'dns' in line_low_fast or
+                            'domain' in line_low_fast or 'park' in line_low_fast)
+            if not has_dns_hint:
+                if not search_term or (search_term.lower() not in line_low_fast and '%' not in line_exact):
+                    continue
+            if not DNS_KEYWORDS_REGEX.search(line_exact):
+                if not search_term:
+                    continue
+                if search_term.lower() not in line_low_fast and '%' not in line_exact:
+                    continue
+            decoded_line = url_unquote(line_exact) if '%' in line_exact else line_exact
             decoded_low = decoded_line.lower()
 
             if not DNS_KEYWORDS_REGEX.search(decoded_line):
                 if not (search_term and search_term.lower() in decoded_low):
                     continue
 
-            if search_term and search_term.lower() not in decoded_low:
-                continue
-
+            dnsadmin_parsed = None
             if is_da:
                 m_da = DA_SYSTEM_DATE_REGEX.match(line_exact)
                 if not m_da:
@@ -841,7 +1139,7 @@ def main():
                     event_dt = dt.datetime.strptime(date_str, '%Y:%m:%d-%H:%M:%S')
                 except ValueError:
                     continue
-                if since_dt and not (since_dt <= event_dt <= now):
+                if since_dt and event_dt < since_dt:
                     continue
                 if parsed_df and not event_matches_date_filter(event_dt, parsed_df):
                     continue
@@ -853,19 +1151,22 @@ def main():
                 action_label, category = classify_action(body, method)
                 outcome = 'CONFIRMED' if category == 'MUTATION' else 'QUERY'
             elif is_dnsadmin:
-                # dnsadmin_log registra confirmaciones reales de operaciones de zona
                 m_dt = re.search(r'\[([^\]]+)\]', line_exact)
                 date_str = m_dt.group(1) if m_dt else ''
                 event_dt = parse_cpanel_date(date_str)
-                if since_dt and event_dt and not (since_dt <= event_dt <= now):
+                if since_dt and event_dt and event_dt < since_dt:
                     continue
                 if parsed_df and not event_matches_date_filter(event_dt, parsed_df):
                     continue
+                dnsadmin_parsed = parse_dnsadmin_line(line_exact)
+                if not dnsadmin_parsed:
+                    continue
                 log_user = 'dnsadmin'
                 ip_info = extract_ip_chain('127.0.0.1', line_exact)
-                method, uri, status_code, referer = 'INTERNAL', decoded_line[:120], 200, '-'
-                action_label, category = classify_action(decoded_line, 'POST')
-                outcome = 'CONFIRMED' if category == 'MUTATION' else 'QUERY'
+                method, uri, referer = 'INTERNAL', dnsadmin_parsed['op'], '-'
+                status_code = 200 if dnsadmin_parsed['ok'] else 500
+                action_label, category = classify_action(dnsadmin_parsed['op'], 'POST')
+                outcome = 'CONFIRMED' if (category == 'MUTATION' and dnsadmin_parsed['ok']) else ('FAILED' if not dnsadmin_parsed['ok'] else 'QUERY')
             else:
                 m_clf = CPANEL_LOG_REGEX.match(line_exact)
                 if not m_clf:
@@ -873,7 +1174,7 @@ def main():
                 peer_ip, _, log_user, date_str, method, uri, status_s, _, rest = m_clf.groups()
                 status_code = int(status_s)
                 event_dt = parse_cpanel_date(date_str)
-                if since_dt and event_dt and not (since_dt <= event_dt <= now):
+                if since_dt and event_dt and event_dt < since_dt:
                     continue
                 if parsed_df and not event_matches_date_filter(event_dt, parsed_df):
                     continue
@@ -885,25 +1186,21 @@ def main():
                 action_label, category = classify_action(uri, method)
                 outcome = classify_outcome(status_code, category, 'access_log')
 
-            # Filtros por usuario (incluye dueño o root/reseller actuando sobre el dominio)
-            if target_user:
-                if log_user.lower() != target_user and target_user not in decoded_low:
-                    continue
+            # Corroborar X-Forwarded-For con session_log/login_log si aplica
+            if ip_info['xff_ips'] and ip_info['xff_trusted_proxy']:
+                u_low = log_user.lower()
+                if u_low in corroborated_ips_by_user and ip_info['origin_ip'] in corroborated_ips_by_user[u_low]:
+                    ip_info['xff_verified'] = True
 
-            # Filtro por IP objetivo y exclusiones sobre IP resuelta
-            actor_ip = ip_info['origin_ip']
-            if any(actor_ip.startswith(ex) for ex in exclude_ips):
+            # Deduplicar líneas solapadas entre archivo activo y archive/
+            dedup_key = (date_str, log_user, method, uri if not is_dnsadmin else line_exact, status_code, ip_info['connection_ip'])
+            if dedup_key in seen_event_keys:
                 continue
-            if not ip_info['xff_verified'] and any(ip_info['connection_ip'].startswith(ex) for ex in exclude_ips):
-                continue
-            if target_ip:
-                t_norm = normalize_ip(target_ip)
-                if t_norm not in (ip_info['origin_ip'], ip_info['connection_ip']) and t_norm not in ip_info['xff_ips']:
-                    continue
+            seen_event_keys.add(dedup_key)
 
             decoded_uri = url_unquote(uri)
             params = extract_parameters(decoded_uri)
-            dom = params.get('domain') or params.get('rootdomain') or ''
+            dom = (dnsadmin_parsed['zone'] if dnsadmin_parsed else '') or params.get('domain') or params.get('rootdomain') or ''
             rec_name = params.get('name') or params.get('subdomain') or ''
             rec_type = params.get('type') or ''
             rec_dest = params.get('address') or params.get('cname') or params.get('txtdata') or ''
@@ -916,54 +1213,235 @@ def main():
             elif rec_name:
                 fqdn = rec_name
 
-            if target_domain and not domain_matches_target(target_domain, decoded_low, dom, rec_name, fqdn):
-                continue
-
-            # Deduplicar líneas solapadas entre archivo activo y archive/
-            dedup_key = (date_str, log_user, method, uri, status_code, ip_info['connection_ip'])
-            if dedup_key in seen_event_keys:
-                continue
-            seen_event_keys.add(dedup_key)
-
-            if rec_name and dom:
-                summary_detail = "%s (%s) -> %s" % (fqdn, rec_type or '?', rec_dest or '?')
-            elif dom:
-                summary_detail = "Zona: %s" % dom
-            else:
-                summary_detail = redact_sensitive(decoded_uri[:80])
-
-            outcome_counter[outcome] += 1
-            ip_counter[actor_ip] += 1
-            user_counter[log_user] += 1
-            if dom:
-                domain_counter[dom] += 1
-            action_counter["[%s] %s" % (outcome, action_label)] += 1
-
-            # Solo contar tipos de registro en mutaciones confirmadas o solicitudes 2xx
-            if outcome in ('CONFIRMED', 'REQUEST_2XX'):
-                if '_multi_types' in params:
-                    for mt in params['_multi_types']:
-                        type_counter[mt] += 1
-                elif rec_type:
-                    type_counter[rec_type.upper()] += 1
-
-            matched_events.append({
+            raw_candidates.append({
                 'dt': event_dt,
                 'epoch': dt_to_epoch(event_dt) if event_dt else 0,
                 'date_str': date_str,
                 'user': log_user,
+                'effective_user': log_user,
                 'ip_info': ip_info,
-                'real_ip': actor_ip,
+                'real_ip': ip_info['origin_ip'],
                 'action': action_label,
                 'category': category,
                 'outcome': outcome,
                 'domain': dom,
-                'detail': summary_detail,
+                'rec_name': rec_name,
+                'rec_type': rec_type,
+                'rec_dest': rec_dest,
+                'fqdn': fqdn,
+                'params': params,
+                'decoded_uri': decoded_uri,
+                'decoded_low': decoded_low,
                 'status': status_code,
                 'method': method,
                 'referer': redact_sensitive(referer),
                 'raw': line_exact,
+                'source': 'dnsadmin_log' if is_dnsadmin else ('da_system' if is_da else 'access_log'),
+                'dnsadmin': dnsadmin_parsed,
+                'cluster_replicas': 1,
+                'diff': None,
+                'has_prior_version': None,
+                'correlation': None,
             })
+
+    # 1. Deduplicar replicación DNS Cluster en dnsadmin_log y calcular diff de versiones SAVEZONE
+    dnsadmin_events = [e for e in raw_candidates if e['source'] == 'dnsadmin_log']
+    other_events = [e for e in raw_candidates if e['source'] != 'dnsadmin_log']
+    dnsadmin_events.sort(key=lambda x: (x['epoch'], x['date_str']))
+
+    deduped_dnsadmin = []
+    for ev in dnsadmin_events:
+        da = ev['dnsadmin']
+        merged = False
+        if da and da['op'] == 'SAVEZONE' and da['zone']:
+            # Buscar réplica idéntica (misma zona y mismo contenido) en ventana <= 5s
+            for prev in reversed(deduped_dnsadmin):
+                if abs(ev['epoch'] - prev['epoch']) > 5:
+                    break
+                pda = prev['dnsadmin']
+                if pda and pda['op'] == 'SAVEZONE' and pda['zone'] == da['zone'] and pda['zonedata'] == da['zonedata']:
+                    prev['cluster_replicas'] += 1
+                    merged = True
+                    break
+        if not merged:
+            deduped_dnsadmin.append(ev)
+
+    # Calcular diff entre versiones consecutivas de SAVEZONE por zona
+    last_zone_records = {}
+    for ev in deduped_dnsadmin:
+        da = ev['dnsadmin']
+        if da and da['op'] == 'SAVEZONE' and da['zone'] and da['records']:
+            z = da['zone']
+            if z in last_zone_records:
+                ev['has_prior_version'] = True
+                ev['diff'] = diff_zone_records(last_zone_records[z], da['records'])
+            else:
+                ev['has_prior_version'] = False
+            last_zone_records[z] = da['records']
+
+    # 2. Correlacionar access_log <-> dnsadmin_log (temporal + dueño en /etc/userdomains)
+    access_events = [e for e in other_events if e['source'] == 'access_log']
+    for da_ev in deduped_dnsadmin:
+        da = da_ev['dnsadmin']
+        zone = da['zone'] if da else ''
+        zone_owner = lookup_domain_owner(zone, mapping=userdomains_map) if zone else None
+        best_acc = None
+        best_score = -1
+        best_delta = 999
+        for acc_ev in access_events:
+            delta = abs(acc_ev['epoch'] - da_ev['epoch'])
+            if delta > 10:
+                continue
+            if acc_ev['category'] != 'MUTATION' and da_ev['category'] == 'MUTATION':
+                continue
+            owner_match = bool(zone_owner and acc_ev['user'].lower() == zone_owner.lower())
+            root_match = acc_ev['user'].lower() == 'root'
+            if delta <= 2 and (owner_match or root_match):
+                score = 3
+            elif delta <= 5 and (owner_match or root_match):
+                score = 2
+            elif delta <= 5:
+                score = 1
+            else:
+                score = 0
+            if score > best_score or (score == best_score and delta < best_delta):
+                best_score = score
+                best_delta = delta
+                best_acc = acc_ev
+
+        if best_acc and best_score >= 1:
+            conf = 'ALTA' if best_score == 3 else ('MEDIA' if best_score == 2 else 'BAJA')
+            corr_info = {
+                'confidence': conf,
+                'delta_sec': best_delta,
+                'effective_user': best_acc['user'],
+                'origin_ip': best_acc['real_ip'],
+                'zone': zone,
+            }
+            da_ev['effective_user'] = best_acc['user']
+            da_ev['user'] = best_acc['user']
+            da_ev['ip_info'] = best_acc['ip_info']
+            da_ev['real_ip'] = best_acc['real_ip']
+            da_ev['correlation'] = corr_info
+            best_acc['correlation'] = corr_info
+            if not best_acc['domain'] and zone:
+                best_acc['domain'] = zone
+                best_acc['fqdn'] = zone
+            # Propagar texto decodificado de dnsadmin al access_log correlacionado para filtros post-correlación
+            if da and da['zonedata']:
+                best_acc['_correlated_zonedata_low'] = da['zonedata'].lower()
+                best_acc['_correlated_records'] = da['records']
+
+    all_events = deduped_dnsadmin + other_events
+
+    # 3. Aplicar filtros (usuario, IP, exclusiones, dominio, término de búsqueda) DESPUÉS de correlacionar
+    matched_events = []
+    ip_counter = collections.Counter()
+    user_counter = collections.Counter()
+    domain_counter = collections.Counter()
+    action_counter = collections.Counter()
+    type_counter = collections.Counter()
+    outcome_counter = collections.Counter()
+
+    for ev in all_events:
+        if target_user:
+            u_eff = (ev.get('effective_user') or ev['user']).lower()
+            z_owner = (lookup_domain_owner(ev['domain'], mapping=userdomains_map) or '').lower() if ev['domain'] else ''
+            if u_eff != target_user and ev['user'].lower() != target_user and z_owner != target_user and target_user not in ev['decoded_low']:
+                continue
+
+        ip_info = ev['ip_info']
+        actor_ip = ip_info['origin_ip']
+        if any(actor_ip.startswith(ex) for ex in exclude_ips):
+            continue
+        if not ip_info.get('xff_trusted_proxy') and any(ip_info['connection_ip'].startswith(ex) for ex in exclude_ips):
+            continue
+        if target_ip:
+            t_norm = normalize_ip(target_ip)
+            if t_norm not in (ip_info['origin_ip'], ip_info['connection_ip']) and t_norm not in ip_info['xff_ips']:
+                continue
+
+        corr_zlow = ev.get('_correlated_zonedata_low', '')
+        searchable_low = ev['decoded_low'] + ('\n' + corr_zlow if corr_zlow else '')
+        if search_term and search_term.lower() not in searchable_low:
+            continue
+
+        if target_domain:
+            dom_hit = domain_matches_target(target_domain, searchable_low, ev['domain'], ev['rec_name'], ev['fqdn'])
+            if not dom_hit and ev.get('dnsadmin') and ev['dnsadmin']['records']:
+                for r in ev['dnsadmin']['records']:
+                    if domain_matches_target(target_domain, '', ev['domain'], r['name'], r['fqdn']):
+                        dom_hit = True
+                        break
+            if not dom_hit:
+                continue
+
+        # Construir detalle legible
+        da = ev.get('dnsadmin')
+        if da and da['op'] == 'SAVEZONE':
+            parts_det = ["Zona: %s" % (da['zone'] or '?')]
+            if da['serial']:
+                parts_det.append("SOA %s" % da['serial'])
+            if ev['cluster_replicas'] > 1:
+                parts_det.append("cluster_replicas=%d" % ev['cluster_replicas'])
+            if ev['diff']:
+                d = ev['diff']
+                changes = []
+                for r in d['added']:
+                    changes.append("+%s (%s %s -> %s)" % (r['fqdn'], r['ttl'], r['rtype'], r['value']))
+                for r in d['modified']:
+                    changes.append("~%s (%s -> %s)" % (r['fqdn'], r['old_value'], r['value']))
+                for r in d['removed']:
+                    changes.append("-%s (%s -> %s)" % (r['fqdn'], r['rtype'], r['value']))
+                parts_det.append("Cambios vs versión previa: " + (", ".join(changes[:6]) if changes else "sin cambios en registros"))
+            elif ev['has_prior_version'] is False:
+                # Filtrar registros relevantes si hay target_domain/search_term
+                rel_recs = da['records']
+                if target_domain or search_term:
+                    needle = (search_term or target_domain).lower()
+                    filtered_recs = [r for r in da['records'] if needle in r['fqdn'] or needle in r['value'].lower() or needle in r['name']]
+                    if filtered_recs:
+                        rel_recs = filtered_recs
+                rec_strs = ["%s %s IN %s %s" % (r['fqdn'], r['ttl'], r['rtype'], r['value']) for r in rel_recs[:5]]
+                parts_det.append("Sin versión anterior en logs (presencia en SAVEZONE, no creación confirmada): " + "; ".join(rec_strs))
+            summary_detail = " | ".join(parts_det)
+        elif ev['rec_name'] and ev['domain']:
+            summary_detail = "%s (%s) -> %s" % (ev['fqdn'], ev['rec_type'] or '?', ev['rec_dest'] or '?')
+        elif ev['domain']:
+            summary_detail = "Zona: %s" % ev['domain']
+        else:
+            summary_detail = redact_sensitive(ev['decoded_uri'][:80])
+
+        if ev.get('correlation'):
+            c = ev['correlation']
+            summary_detail += " [Correlación %s (Δ=%.1fs): usuario=%s, IP=%s]" % (
+                c['confidence'], c['delta_sec'], c['effective_user'], c['origin_ip']
+            )
+        ev['detail'] = summary_detail
+
+        outcome_counter[ev['outcome']] += 1
+        ip_counter[actor_ip] += 1
+        user_counter[ev['user']] += 1
+        if ev['domain']:
+            domain_counter[ev['domain']] += 1
+        action_counter["[%s] %s" % (ev['outcome'], ev['action'])] += 1
+
+        if ev['outcome'] in ('CONFIRMED', 'REQUEST_2XX'):
+            if '_multi_types' in ev['params']:
+                for mt in ev['params']['_multi_types']:
+                    type_counter[mt] += 1
+            elif ev['rec_type']:
+                type_counter[ev['rec_type'].upper()] += 1
+            elif ev.get('diff'):
+                for r in ev['diff']['added'] + ev['diff']['modified'] + ev['diff']['removed']:
+                    type_counter[r['rtype']] += 1
+            elif da and da['records'] and (target_domain or search_term):
+                needle = (search_term or target_domain).lower()
+                for r in da['records']:
+                    if needle in r['fqdn'] or needle in r['value'].lower() or needle in r['name']:
+                        type_counter[r['rtype']] += 1
+
+        matched_events.append(ev)
 
     # Orden cronológico estricto antes de aplicar --limit
     matched_events.sort(key=lambda x: (x['epoch'], x['date_str']))
@@ -1018,6 +1496,8 @@ def main():
     out.append("Generado el: %s | Archivos leídos: %d (archive=%s)" % (now.strftime('%Y-%m-%d %H:%M:%S'), files_read, include_archive))
     if detected_owner:
         out.append("Dueño detectado en /etc/userdomains: %s" % detected_owner)
+    if read_errors:
+        out.append("Advertencias/Errores de lectura (%d): %s" % (len(read_errors), "; ".join(read_errors[:5])))
 
     out.append("\nHALLAZGOS PRINCIPALES:")
     out.append("  Confirmadas (dnsadmin/DA) / Solicitudes 2xx: %d (%d confirmadas, %d 2xx)" % (
@@ -1041,18 +1521,29 @@ def main():
             ip_info = ev['ip_info']
             geo = query_ip_info(ev['real_ip'], allow_geo=(not args.no_geo))
             geo_desc = "%s - %s" % (geo.get('countryCode', '??'), geo.get('isp', 'N/A')) if geo else 'Geo N/A'
-            xff_note = "peer=%s, XFF=%s" % (
-                ip_info['connection_ip'],
-                'verificado' if ip_info['xff_verified'] else 'no verificado'
-            ) if ip_info['xff_ips'] else 'conexión directa'
+            if ip_info['xff_ips']:
+                if ip_info.get('xff_verified'):
+                    xff_label = 'corroborado por session/login_log'
+                elif ip_info.get('xff_trusted_proxy'):
+                    xff_label = 'reportado vía proxy local (no corroborado)'
+                else:
+                    xff_label = 'no verificado (peer externo)'
+                xff_note = "peer=%s, XFF=%s" % (ip_info['connection_ip'], xff_label)
+            else:
+                xff_note = 'conexión directa'
+            local_ts = ev['dt'].strftime('%Y-%m-%d %H:%M:%S') if ev['dt'] else ''
             out.append("  %s | [%s] %s | %s | HTTP %s (%s)" % (
                 ev['date_str'], ev['outcome'], ev['action'], ev['user'], ev['status'], ev['method']
             ))
-            out.append("    IP: %s (%s) [%s]" % (ev['real_ip'], xff_note, geo_desc))
+            ts_note = " | Hora local: %s" % local_ts if local_ts and local_ts not in ev['date_str'] else ""
+            out.append("    IP: %s (%s) [%s]%s" % (ev['real_ip'], xff_note, geo_desc, ts_note))
             if ev['detail']:
                 out.append("    Detalle: %s" % ev['detail'])
     else:
-        out.append("  Sin eventos DNS/subdominios en los logs para los filtros aplicados.")
+        if read_errors:
+            out.append("  Sin eventos coincidentes; sin embargo hubo %d error(es) de lectura (ver cabecera)." % len(read_errors))
+        else:
+            out.append("  Sin eventos DNS/subdominios en los logs para los filtros aplicados.")
 
     # Notas independientes para IRIS SOC Abuse Sync
     out.append("\n" + "=" * 80)
